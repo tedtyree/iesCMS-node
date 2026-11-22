@@ -26,7 +26,8 @@ class iesCommonLib {
         svg: 'image/svg+xml',
         js: 'application/javascript',
         pdf: 'application/pdf',
-        apk: 'application/vnd.android.package-archive'
+        apk: 'application/vnd.android.package-archive',
+        xml: 'application/atom+xml'
     };
 
     constructor() { 
