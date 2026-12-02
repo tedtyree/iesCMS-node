@@ -306,8 +306,15 @@ class webEngine {
                     } // end if (this.errorMessage=="")
                 } // end if (cpStatus && cpStatus!="OK")	
 
+                // cms.pageId was just redirected to form_submit_ok/form_submit_error/form_submit_captcha
+                // (or a custom OnSuccessGoTo/OnErrorGoTo/OnCaptchaGoTo target) above - filePath must be
+                // kept in sync, since it (not cms.pageId) is what the file lookup below actually uses to
+                // pick which .cfg to load. Without this, every form submission re-rendered form_submit.cfg's
+                // own static body text instead of the intended redirect target. [ERR-FORMREDIRECT-01]
+                filePath = cms.pageId;
+
             } // end if (FormProcessedFlag==true && cms.pageId != "runcmd")
-   
+
         }
 
         // ***************************************** END CODE FOR PROCESSING FORMS
