@@ -741,6 +741,32 @@ http.createServer(async (req, res) => {
             // Get a few key parameters from SITE
             cms.debugMode = cms.getParamNum("debugMode");
 
+            // Legacy .ashx permanent-redirect gatekeeper [#REQ-LEGACY-ASHX-01] — strictly
+            // opt-in per site via LegacyAshxRedirect:true in site.cfg/site.jfx (missing/false
+            // = zero behavior change, falls through to the static allow-list below exactly as
+            // before). For a migrated site whose old .NET/ASP app served pages as
+            // <oldSiteId>/<page>.ashx (iesCMS's old URL scheme), this 301-redirects to the
+            // new site's equivalent page so existing Google/cached links keep working instead
+            // of 404ing. LegacyUrlPrefix (default "") names the old site's folder/SiteID
+            // segment to strip — the new site's own SiteID is often different (e.g. upvnews'
+            // old SiteID was "news": /news/contact.ashx -> /contact), so this can't just reuse
+            // cms.siteId. Query string is preserved verbatim; only a leading segment that
+            // case-insensitively matches LegacyUrlPrefix is stripped, and only the trailing
+            // ".ashx" is removed from the filename — everything else in the path (and whether
+            // a page by that name actually exists) is left for the normal page lookup to
+            // resolve, same as any other URL.
+            if (!cms.abort && cms.pathExt == 'ashx' && cms.SITE.getBool('LegacyAshxRedirect', false)) {
+                  const legacyPrefix = cms.SITE.getStr('LegacyUrlPrefix', '').toLowerCase();
+                  let segs = decodeURI(cms.url.pathname).replace(/^\/+/, '').split('/');
+                  if (legacyPrefix && segs[0] && segs[0].toLowerCase() == legacyPrefix) { segs = segs.slice(1); }
+                  let last = (segs.pop() || '').replace(/\.ashx$/i, '');
+                  segs.push(last);
+                  cms.redirect = '/' + segs.join('/') + (cms.url.search || '');
+                  cms.redirectStatusCode = 301;
+                  cms.resultType = 'redirect';
+                  cms.abort = true; // short-circuits the allow-list check below (which already respects cms.abort)
+            }
+
             // Static file allow-list [#REQ-STATIC-ALLOW-01] — default-deny for anything
             // that would otherwise fall into the generic static-file branch. Only applies
             // to that branch (not '', htm, html — page lookups; not cfg — already blocked
@@ -964,8 +990,10 @@ http.createServer(async (req, res) => {
                   // For this one just set cms.redirect = destination page or URL
                   // This one shows an HTML page (in case redirect fails), sets cookies, and then redirects.
                   // (see below for alternate redirect)
+                  // cms.redirectStatusCode: optional, defaults to 302 (unchanged behavior for every
+                  // existing caller) — set to 301 for a true permanent redirect [#REQ-LEGACY-ASHX-01].
                   myHead.push(['Location', cms.redirect]);
-                  res.writeHead(302, myHead);
+                  res.writeHead(cms.redirectStatusCode || 302, myHead);
             } else {
 
                   res.writeHead(200, myHead);
@@ -1041,7 +1069,9 @@ http.createServer(async (req, res) => {
                         }
                   }
                   myHead.push(['Location', cms.redirect]);
-                  res.writeHead(302, myHead);
+                  // cms.redirectStatusCode: optional, defaults to 302 (unchanged behavior for every
+                  // existing caller) — set to 301 for a true permanent redirect [#REQ-LEGACY-ASHX-01].
+                  res.writeHead(cms.redirectStatusCode || 302, myHead);
 
             } catch (err) {
                   console.log(err.message);
