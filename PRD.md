@@ -257,6 +257,18 @@ Allows a web developer to drop a complete original HTML website into a site's `/
 - Files are served with the correct MIME type using the standard CMS mime table [#REQ-ORIG-01-10]
 - Implemented entirely in `app.js` — no per-site engine changes needed [#REQ-ORIG-01-11]
 
+## Legacy .ashx/.aspx Permanent Redirect [#REQ-LEGACY-ASHX-01]
+
+For a site migrated from the old .NET-era iesCMS, old content URLs (`<oldSiteId>/<page>.ashx` or `.aspx`) still get hit via search engines and cached links. Opt-in per site, 301-redirects them to the new equivalent page.
+
+- Opt-in: `LegacyAshxRedirect:true` in `site.cfg`/`site.jfx` [#REQ-LEGACY-ASHX-01-01]. Missing/false = zero behavior change.
+- `LegacyUrlPrefix` (default `""`) names the old site's folder/SiteID segment to strip — old and new SiteID are often different (e.g. upvnews: old `news`, new `upvnews`) [#REQ-LEGACY-ASHX-01-02]
+- Applies to `.ashx` and `.aspx` identically, same two fields, no separate flag [#REQ-LEGACY-ASHX-01-03]
+- Strips the matching leading path segment (case-insensitive) and the trailing extension, preserves the query string verbatim, issues a true `301` [#REQ-LEGACY-ASHX-01-04]
+- Only works for "one physical page per file" old URLs (the `.ashx` pattern) — a site that routed many pages through a single `.aspx` dispatcher (`default.aspx?page=X`) would need an actual page-name lookup, which this doesn't provide; such a site should simply not set the flag [#REQ-LEGACY-ASHX-01-05]
+- Implemented entirely in `app.js`, before the static allow-list check — no per-site engine changes needed [#REQ-LEGACY-ASHX-01-06]
+- Added an optional `cms.redirectStatusCode` (defaults to `302`) to both of iesCMS's existing redirect mechanisms, so a true `301` is now available anywhere, not just here [#REQ-LEGACY-ASHX-01-07]
+
 ## Mobile / API Client Authentication [#REQ-MOBILE-AUTH-01]
 
 The standard auth flow issues the JWT as an `HttpOnly` cookie (`Set-Cookie: token=<jwt>`) and reads it back from `Cookie: token=<jwt>` on subsequent requests. Browser clients handle this automatically. Native mobile apps (e.g. React Native / Expo) cannot rely on cookie jars in the same way, and secure-storage best practice is to hold the token in the OS keychain (iOS Keychain / Android Keystore) and send it as a header.
