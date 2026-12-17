@@ -4,6 +4,20 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ---
 
+## Check for a site's own CLAUDE.md first
+
+Before working inside `websites/<siteId>/`, check whether that folder has its own `CLAUDE.md`
+(several already do — e.g. `websites/chatbot/`, `websites/upvnews/`). When one exists, read it and
+follow it alongside this file: it covers things this file can't, because they're specific to that
+one site and change independently of the platform — its own deploy process, where its production
+credentials live, local dev quirks (a site-specific Docker DB, an odd container name), and its own
+content pipelines. This file documents the shared iesCMS platform; a site's own CLAUDE.md documents
+running *that site*. Most sites are also their own separate git repository (check `git remote -v`
+from inside the site's folder if unsure) — a site's CLAUDE.md will say so up front when that's the
+case, and the platform-off-limits-without-permission rule applies the same way everywhere it does.
+
+---
+
 ## Running the Server
 
 ```bash
