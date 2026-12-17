@@ -1,4 +1,9 @@
 var eClass,fDirty,fSingleRecord,urlObj,world,sworld,urlParent,eCmd,SearchConfig,recType,RemoveOK=false,currPageNum="&page=1";
+// gUserEntersNewKey: mirrors the eclass config's UserEntersNewKey (server default "true" when
+// absent — see require/iesCommon.js's "editlist-info" case). false = DB generates the primary
+// key on INSERT (bigserial/sequence), so GenForm() hides/defaults that field when adding a
+// record. Set from SetHeader()'s editlist-info response below.
+var gUserEntersNewKey=true;
 
 $.extend({
   getUrlVars: function(){
@@ -77,6 +82,7 @@ $(document).ready(function(){
 	SearchConfig = vData;
 	if (!SearchConfig) {SearchConfig = {};}
 	if (!SearchConfig.SpecialFlags) {SearchConfig.SpecialFlags = "";}
+	gUserEntersNewKey = (('' + (SearchConfig.UserEntersNewKey === undefined ? 'true' : SearchConfig.UserEntersNewKey)).toLowerCase() == 'true');
 	RemoveOK=false;
 	try {
 		if (vData['RemoveOK'].toLowerCase()=='true') { RemoveOK=true; $('#remove_ok').show(); }

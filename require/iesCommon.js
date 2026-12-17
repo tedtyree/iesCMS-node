@@ -1441,6 +1441,7 @@ class iesCommonLib {
                     newHeader.add(this.editlistj.getStr("SpecialFlags"),"SpecialFlags");
                     newHeader.add(this.editlistj.getStr("PrimaryKey"),"PrimaryKey");
                     newHeader.add(this.editlistj.getStr("PrimaryKeyNumeric"),"PrimaryKeyNumeric");
+                    newHeader.add(this.editlistj.getStr("UserEntersNewKey","true"),"UserEntersNewKey");
                     newHeader.add(this.editlistj.i("SearchList"),"SearchList");
                     ret.ReturnJson = newHeader.Stringify();
                     break;
