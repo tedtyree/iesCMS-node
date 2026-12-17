@@ -268,6 +268,7 @@ For a site migrated from the old .NET-era iesCMS, old content URLs (`<oldSiteId>
 - Only works for "one physical page per file" old URLs (the `.ashx` pattern) — a site that routed many pages through a single `.aspx` dispatcher (`default.aspx?page=X`) would need an actual page-name lookup, which this doesn't provide; such a site should simply not set the flag [#REQ-LEGACY-ASHX-01-05]
 - Implemented entirely in `app.js`, before the static allow-list check — no per-site engine changes needed [#REQ-LEGACY-ASHX-01-06]
 - Added an optional `cms.redirectStatusCode` (defaults to `302`) to both of iesCMS's existing redirect mechanisms, so a true `301` is now available anywhere, not just here [#REQ-LEGACY-ASHX-01-07]
+- Only acts on `GET` requests — a redirect response to a `POST` always drops the body, which would silently eat form submissions aimed at an old `.ashx`/`.aspx` form action instead of letting them fail normally [#REQ-LEGACY-ASHX-01-08]
 
 ## Mobile / API Client Authentication [#REQ-MOBILE-AUTH-01]
 
