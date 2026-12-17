@@ -761,7 +761,13 @@ http.createServer(async (req, res) => {
             // default.aspx?page=X) needs an actual page-name lookup, not a URL rewrite — this
             // generic strip-and-redirect won't resolve those correctly, so such a site should
             // simply not set LegacyAshxRedirect.
-            if (!cms.abort && (cms.pathExt == 'ashx' || cms.pathExt == 'aspx') && cms.SITE.getBool('LegacyAshxRedirect', false)) {
+            // GET only: a 301/302 redirect response to a POST always drops the request body —
+            // any surviving old <form action="...ashx/aspx"> (e.g. a leftover un-migrated login
+            // form) would have its submitted fields silently discarded and land on some
+            // unrelated GET page instead of ever reaching a real handler. A POST to a legacy
+            // URL this platform has no handler for should just fall through to its normal
+            // (unrelated) outcome, not get redirected.
+            if (!cms.abort && req.method == 'GET' && (cms.pathExt == 'ashx' || cms.pathExt == 'aspx') && cms.SITE.getBool('LegacyAshxRedirect', false)) {
                   const legacyPrefix = cms.SITE.getStr('LegacyUrlPrefix', '').toLowerCase();
                   let segs = decodeURI(cms.url.pathname).replace(/^\/+/, '').split('/');
                   if (legacyPrefix && segs[0] && segs[0].toLowerCase() == legacyPrefix) { segs = segs.slice(1); }
