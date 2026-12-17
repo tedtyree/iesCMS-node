@@ -4,6 +4,10 @@ var eClass,fDirty,fSingleRecord,urlObj,world,sworld,urlParent,eCmd,SearchConfig,
 // key on INSERT (bigserial/sequence), so GenForm() hides/defaults that field when adding a
 // record. Set from SetHeader()'s editlist-info response below.
 var gUserEntersNewKey=true;
+// joditInstances: Jodit (WYSIWYG) editor instances created for "richtext" fields, keyed by the
+// rt_-prefixed textarea id they replace. Jodit.instances exists too, but its key format isn't
+// documented, so we track our own mapping instead of relying on it.
+var joditInstances={};
 
 $.extend({
   getUrlVars: function(){
@@ -144,7 +148,7 @@ function ReturnSearch(sData) {
 						let field = (k.Field + '').replace(/\`/g,'');
 						let j = row[field] !== undefined ? row[field] : row[field.toLowerCase()];
 						if (j) { j = j + ''; } else { j = ''; }
-						if (k.Flags && k.Flags.toLowerCase().indexOf('l')>0) {
+						if (k.Flags && k.Flags.toLowerCase().indexOf('l')>=0) {
 							link2a = link1a;
 							link2b = link1b;
 						} else {
@@ -237,16 +241,25 @@ function SetItem(sData,sItem) {
 	$('#editlist_form').html(form);
 	$('#editlist_form :input').change( function() {FormDirty();} );   // DEBUG DEBUG DEBUG - fix here!!! WORK FUTURE
 
-	//*** REPLACE/CONVERT all rt_ text boxes to become a CKEditor...
+	//*** REPLACE/CONVERT all rt_ text boxes to become a Jodit WYSIWYG editor...
 	var $textareas = $("textarea");
 	if ($textareas.length) {
        $textareas.each(function () {
 	     if (this.id.substring(0,3)=='rt_') {
-		  		try { var cke = CKEDITOR.replace(this.id); // Convert text area to CKEDITOR
-					CKFinder.setupCKEditor( cke, '/ckfinder/' ); // Attach the CKFinder to the Editor (enables 'Browse Server' button)	
-					if (!(typeof(ckConfigCSS) === "undefined")) { cke.config.contentsCss = ckConfigCSS; }
-					if (!(typeof(ckConfigToolbar) === "undefined")) { cke.config.toolbar = ckConfigToolbar; }
-					} catch (err) { }
+		  		try {
+					var jodit = Jodit.make('#' + this.id, {
+						uploader: {
+							url: '/runcmd?cmd=admin/uploadImage',
+							withCredentials: true,
+							// Must match the field name cmsCommon/cmd/admin/uploadImage_admin.js
+							// reads from the parsed multipart body (files.file).
+							filesVariableName: function () { return 'file'; },
+							error: function (e) { alert('Image upload failed: ' + (e && e.message ? e.message : e)); }
+						}
+					});
+					jodit.value = $(this).val(); // seed from the textarea's current content
+					joditInstances[this.id] = jodit;
+					} catch (err) { console.log(err); }
 			}
        });
 	}
@@ -322,13 +335,14 @@ function ShowPanel(sPanel) {
 
 }
 
-function clear_CKeditor() {
-	//*** First destroy all instances of the CKEditor...
+function clearRichTextEditors() {
+	//*** First destroy all Jodit instances created for rt_ textareas...
 	var $textareas = $("textarea");
 	if ($textareas.length) {
        $textareas.each(function () {
 	     if (this.id.substring(0,3)=='rt_') {
-		  try { CKEDITOR.instances[this.id].destroy(); } catch (err) { }
+		  try { if (joditInstances[this.id]) { joditInstances[this.id].destruct(); } } catch (err) { }
+		  delete joditInstances[this.id];
 			}
        });
 	}
@@ -338,13 +352,12 @@ function SaveItem(CloseAfter) {
     //**** NOTE: eClass and Item must be included it the form as a field (usually hidden).
 	try {
 	//*** First capture RichText text boxes and copy the content into the corresponding hidden field
-	//*** In the future this is not needed if we upgrade to the latest CKEditor and use the jQuery connector
 		var $textareas = $("textarea");
 		if ($textareas.length) {
 			$textareas.each(function () {
 				if (this.id.substring(0,3)=='rt_') {
-					var instance = CKEDITOR.instances[this.id];
-					if (instance) { $(this).val(instance.getData()); }
+					var instance = joditInstances[this.id];
+					if (instance) { $(this).val(instance.value); }
 					}
 				});
 			}
@@ -389,7 +402,7 @@ function SaveComplete(sData,CloseAfter) {
 	if (CloseAfter==false) { FormClean(); return; }
 	if (fSingleRecord==false) {
 	  ShowPanel('loading');
-	  clear_CKeditor();
+	  clearRichTextEditors();
 	  SendSearch();  //*** requery incase the data changed while we were away.
 	  FormClean();
 	  }
@@ -400,7 +413,7 @@ function CancelEdit() {
  if (fDirty==true) { if (confirm("Are you sure you would like to cancel all changes?")!=true) { return false; } }
  if (fSingleRecord==false) {
    ShowPanel('loading');
-   clear_CKeditor();
+   clearRichTextEditors();
    SendSearch();  //*** requery incase the data changed while we were away.
    }
  else { history.back(); }

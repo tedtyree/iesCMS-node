@@ -553,7 +553,15 @@ http.createServer(async (req, res) => {
       // Get post data using query string 
       try {
 
-            if (cms.req.method === 'POST' || cms.req.method === 'PATCH') {
+            // Skip this for multipart/form-data (file uploads, e.g. admin/uploadImage): that
+            // body is binary, not JSON/URL-encoded text, and a handler further down the request
+            // (e.g. via formidable) needs to read cms.req's raw stream itself — reading it here
+            // would both drain the stream (nothing left for that handler to read) and corrupt
+            // binary bytes by decoding them as a UTF-8 string. Nothing downstream parses
+            // multipart bodies out of cms.body/cms.bodyText today, so skipping this for that
+            // content type changes no existing behavior [#REQ-UPLOAD-01].
+            const isMultipart = (cms.req.headers['content-type'] || '').toLowerCase().startsWith('multipart/form-data');
+            if (!isMultipart && (cms.req.method === 'POST' || cms.req.method === 'PATCH')) {
 
                   const buffers = [];
                   for await (const chunk of req) {

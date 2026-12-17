@@ -120,6 +120,96 @@ page [#REQ-EDITFORM-01-01].
   the codebase is dead C#-syntax reference source in `iesCommon.js` (`public string
   MakeEditRow(...)`, `DirectoryInfo`, etc. — not valid JS, never executed). Porting this is a new
   feature, not a bug fix; left alone pending a separate decision.
+- **Correction to #REQ-EDITFORM-01-04, 2026-12-17** [#REQ-EDITFORM-01-07]: "the CKEditor
+  upgrade/downgrade machinery ... was already fully implemented and present" was only half true.
+  The JS calls (`CKEDITOR.replace()`, `CKEDITOR.instances[...]`) were real and correctly wired, but
+  the actual CKEditor/CKFinder library files were never migrated into this codebase at all — no
+  `ckeditor/` or `ckfinder/` folder exists anywhere in the repo; every admin layout template's
+  `<script src="/ckeditor/ckeditor.js">` etc. 404s. The call was wrapped in `try/catch`, so the
+  failure was silent: a `richtext` field has quietly degraded to a plain `<textarea>`, with no
+  visible error, since this was first written. Replaced entirely with Jodit — see
+  `#REQ-RICHTEXT-01` below.
+- **New bug found/fixed, 2026-12-17** [#REQ-EDITFORM-01-08]: `GenForm()` reads a global
+  `gUserEntersNewKey` to decide whether to hide/default a `Flags:p` (primary key) field when
+  adding a new record — but nothing anywhere declared or assigned it, so clicking "Add" on any
+  eclass whose `EditFields` uses the `p` flag threw `ReferenceError: gUserEntersNewKey is not
+  defined` mid-render, leaving the edit form stuck on "Loading" forever. Dormant since every
+  existing `cmsCommon/config/eclass-*.cfg` avoided the `p` flag entirely; first surfaced by
+  `websites/upvnews/config/eclass-editclass-classifieds.cfg`, the first eclass to use it (on its
+  `ObjID` field). Fixed in two places: the `editlist-info` cmd handler (`require/iesCommon.js`)
+  now includes `UserEntersNewKey` in its response, and `admin-editlist.js`'s `SetHeader()` sets
+  `gUserEntersNewKey` from it (default `true`, matching `saveRecord_admin.js`'s own default).
+- **New bug found/fixed, 2026-12-17** [#REQ-EDITFORM-01-09]: a `SearchList` column's `l` flag is
+  what makes that column's cell a clickable link to open the record (`ReturnSearch()` in
+  `admin-editlist.js`). The check was `k.Flags.toLowerCase().indexOf('l')>0` — strictly *greater
+  than* zero — so `Flags:"l"` alone never worked (the `l` sits at index 0); it only ever worked
+  when paired with another flag first, e.g. `Flags:"sl"`, by lucky convention rather than by
+  design. Every existing `cmsCommon/config/eclass-*.cfg` happened to always pair it that way, so
+  this went unnoticed until `websites/upvnews/config/eclass-editclass-classifieds.cfg` was built
+  with no `l` flag on any `SearchList` column at all, and there was no way to open a record from
+  the list. Fixed the check to `indexOf('l')>=0` so a bare `Flags:"l"` now works too; existing
+  `"sl"`-style flags are unaffected.
+
+## Admin Richtext Editor — Jodit WYSIWYG + Image Upload [#REQ-RICHTEXT-01]
+
+Replaces the dead CKEditor/CKFinder wiring described in `#REQ-EDITFORM-01-07` with a real,
+working WYSIWYG editor and image-upload pipeline for any eclass's `Type:richtext` field, on any
+site — not site-specific, despite being first exercised by
+`websites/upvnews/config/eclass-editclass-classifieds.cfg`'s `aText` field.
+
+- **Editor: Jodit 4.22.3, MIT-licensed** [#REQ-RICHTEXT-01-01] — chosen over continuing with
+  CKEditor (would mean sourcing/vendoring a real CKEditor+CKFinder build, and CKFinder itself is
+  commercial) and over the already-vendored-but-unused `cmsCommon/src/vendor/tinymce/` (TinyMCE is
+  also free/MIT-core, but Jodit is lighter and has no jQuery/other runtime dependency). Vendored at
+  `cmsCommon/src/vendor/jodit/` (`jodit.min.js`, `jodit.min.css`, `LICENSE.txt`), loaded via
+  `<script>`/`<link>` tags in `layout_admin.cfg` and `layout_admin_vue.cfg`, replacing the old
+  (404ing) ckeditor/ckfinder/ckconfig tags there.
+- **Instance lifecycle** [#REQ-RICHTEXT-01-02] — `admin-editlist.js`'s `SetItem()` / `SaveItem()` /
+  `CancelEdit()` create, read, and destroy Jodit instances (`Jodit.make()`, `.value` get/set,
+  `.destruct()`) for every `rt_`-prefixed textarea, tracked in a local `joditInstances` map keyed by
+  textarea id — not via `Jodit.instances`, whose internal key format isn't documented.
+- **Image insertion is immediate, not bundled with the form's Save** [#REQ-RICHTEXT-01-03] — Jodit's
+  built-in `Uploader` module uploads a single file the moment it's picked in the toolbar's Image
+  dialog (its own AJAX round-trip, independent of the surrounding edit form entirely) and inserts
+  the returned URL into the document right then. By the time the admin clicks the form's own Save
+  button, the richtext field's HTML already contains the final image URL(s) — nothing
+  image-related happens at form-save time. (This also means an image uploaded this way and then
+  left in place by a cancelled/abandoned form edit stays on disk, unreferenced — no cleanup job
+  exists for that yet.)
+- **Backend: `cmsCommon/cmd/admin/uploadImage_admin.js`** (`admin/uploadImage`, `auth:'admin'`)
+  [#REQ-RICHTEXT-01-04] — parses the multipart upload with `formidable`; saves into the
+  *requesting* site's own `content/images/` folder (`cms.getParamStr('baseFolder') +
+  '/content/images'`, already on the static-file allow-list, so no new serving path was needed);
+  content-sniffs the saved file with `sharp` (already a dependency) to confirm it's a real,
+  decodable image rather than trusting the client-supplied extension/mimetype; sanitizes the
+  filename (strips path separators/traversal, restricted charset) and de-duplicates it
+  (`name-2.ext`, `name-3.ext`, ...) instead of silently overwriting an existing file of the same
+  name; responds with the JSON shape Jodit's `Uploader` expects:
+  `{ success, time, data: { files: [savedName], baseurl: "/content/images/", isImages: [true] } }`.
+- **New dependency: `formidable` (MIT)** [#REQ-RICHTEXT-01-05] — the only library in this codebase
+  that parses `multipart/form-data` bodies; nothing else did this before. Deliberately not a
+  hand-rolled multipart parser — multipart parsing has enough edge cases that a well-tested library
+  was judged the safer choice, discussed with and approved by the site owner given the added
+  `npm install` step this now requires on deploy (previously, every platform change here only
+  needed a file copy + `pm2 restart`).
+- **Prerequisite platform fix, `app.js`** [#REQ-UPLOAD-01] — `app.js` previously buffered and
+  attempted to JSON/URL-decode the *entire* body of every `POST`/`PATCH` request, unconditionally,
+  before any routing happened. That ran even for a multipart upload: it fully drained `cms.req`'s
+  stream (leaving nothing for `formidable` to read downstream in the cmd handler) and would have
+  corrupted binary file bytes by round-tripping them through a UTF-8 string decode
+  [#REQ-UPLOAD-01-01]. Fixed by skipping that buffering step specifically when the request's
+  `Content-Type` is `multipart/form-data` (checked via `cms.req.headers['content-type']`), leaving
+  the raw stream untouched for a handler to consume directly via `formidable`. Nothing previously
+  parsed a multipart body out of `cms.body`/`cms.bodyText` anyway, so this changes no existing
+  behavior for any other request [#REQ-UPLOAD-01-02]. This is shared, per-request logic in `app.js`
+  itself — the single most central file in the platform — so any future multipart-consuming
+  handler, on any site, benefits from this same fix with no further changes needed.
+- **Not yet implemented** [#REQ-RICHTEXT-01-06]: "browse already-uploaded images" — Jodit's
+  `FileBrowser` module, the free-tier equivalent of the old CKFinder "Browse Server" button. Today
+  an admin can only upload a *new* image per insertion, not pick an existing file already in
+  `content/images/`. Deferred as a fast-follow: `FileBrowser`'s expected backend response contract
+  is thinly documented (unlike `Uploader`'s, which is confirmed via Jodit's own type definitions),
+  so it needs more trial-and-error to wire up correctly than the upload path did.
 
 ## DB Row → FlexJson Conversion: Date/Timestamp Columns [#REQ-DBJSON-01]
 
