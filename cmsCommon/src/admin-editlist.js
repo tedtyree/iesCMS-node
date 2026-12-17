@@ -262,7 +262,16 @@ function SetItem(sData,sItem) {
 			}
        });
 	}
-	
+
+	//*** Attach jQuery UI's Datepicker to every Type:date field, and wire its "reset" link...
+	try {
+		$('.datepicker').datepicker({ dateFormat: 'mm/dd/yy' });
+		$('.cleardate').off('click').on('click', function (evt) {
+			evt.preventDefault();
+			$('#' + $(this).data('target')).val('').datepicker('refresh');
+		});
+	} catch (err) { console.log(err); }
+
 	FormClean();
 	eCmd="Save";
 
@@ -850,12 +859,11 @@ function MakeEditRow(aFlds,dValue, sInterpret, objEnv, ggParams,
 		ret += fAddTxtBox("*******",dField2,nWidth,bReadOnly);
 		ret += "</td>" + sInterpret + "</tr>";
 		break;
-		/*
-	case "date"
-		fAddLit(mEditRow & "<td>")
-		fAddTxtBox(FldDate(dValue),dField2,nWidth,bReadOnly)
-		fAddLit("</td>" & sInterpret & "</tr>")
-		*/
+	case "date":
+		ret += mEditRow + "<td>";
+		ret += fAddDateBox(dValue,dField2,nWidth,bReadOnly);
+		ret += "</td>" + sInterpret + "</tr>";
+		break;
     case "list":
 	case "lkup":
 	case "class":
@@ -1063,6 +1071,20 @@ function fAddTxtBox(sText="", sID="",nCols=45, bReadOnly=false) {
 	vObj=Nothing
 	*/
 		} // End function
+
+// Type:date — ported from the old CMS's mkDateBox(): a text input jQuery UI's Datepicker
+// attaches to (SetItem() calls $('.datepicker').datepicker() after the form is in the DOM —
+// jquery-ui is already loaded by layout_admin.cfg/layout_admin_vue.cfg for other widgets), plus
+// a "reset" link to blank the field (old convention: class='cleardate'; wired up alongside the
+// datepicker init, same place). Does not reformat an existing stored value — whatever string is
+// already there (however that column's been serialized) is left as-is until the admin changes it.
+function fAddDateBox(sText="", sID="", nCols=45, bReadOnly=false) {
+			var readonly = "";
+			if (bReadOnly) { readonly = " readonly "; }
+			let ret = "<input type='text' class='datepicker' id='" + sID + "' name='" + sID + "' cols=" + nCols + " value='" + sText + "'" + readonly + ">";
+			if (!bReadOnly) { ret += " <a href='#' class='cleardate' data-target='" + sID + "'>reset</a>"; }
+			return ret;
+} // End function
 
 function fAddNoteBox(sText="", sID="", nCols=45, nRows=5, bReadOnly=false) {
 			let ret = "";
