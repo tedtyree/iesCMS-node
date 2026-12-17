@@ -1903,6 +1903,20 @@ class iesCommonLib {
                 return;
             }*/
             let EditFields = this.editlistj.i("EditFields");
+            // Resolve plist-<name> field types: a field with Type:"plist-atype" gets its option
+            // list from this eclass file's own top-level "plist-atype" key (a simple comma-
+            // separated string, same "value" / "value:label" format ParseOptsString() already
+            // parses for Type:list/lkup/class — e.g. "Jobs,RealEstate:Real Estate"). Attached here
+            // as each field's "Options" so admin-editlist.js's client-side rendering never needs
+            // the raw eclass file. This is the config-driven dropdown mechanism the old (.NET-era)
+            // CMS supported per-field (confirmed against the old EditClass-Classifieds record in
+            // jobjects.extra) — ported here rather than as one more hardcoded JS option list.
+            for (const fldDef of (EditFields.toJsonArray() || [])) {
+                const fType = fldDef.getStr('Type');
+                if (fType && fType.toLowerCase().indexOf('plist-') === 0) {
+                    fldDef.add(this.editlistj.getStr(fType, ''), 'Options');
+                }
+            }
             let flags = this.editlistj.getStr("SpecialFlags").toLowerCase();
             let PrimaryKey = this.editlistj.getStr("PrimaryKey");
             let PrimaryKeyNumeric = this.editlistj.getBool("PrimaryKeyNumeric",false);
@@ -1965,6 +1979,7 @@ class iesCommonLib {
                     jret.add("success", "msg");
                     jret.add(retRecord, "data");
                     jret.add(EditFields, "editfields");
+                    jret.add(this.editlistj.i("Defaults"), "defaults");
                     jret.add(PrimaryKey, "PrimaryKey");
                     jret.add(wId, "id");
                     ret.ReturnJson = jret;

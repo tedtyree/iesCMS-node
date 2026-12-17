@@ -236,8 +236,7 @@ function OpenItem(sItem,sType,worldOpt) {
 }
 
 function SetItem(sData,sItem) {
-	// FUTURE: pass defaults from eclass*.cfg (Defaults field) so new records pre-populate correctly
-	var form = GenForm(sData.editfields, sData.data, sData.PrimaryKey, sData.id, {});
+	var form = GenForm(sData.editfields, sData.data, sData.PrimaryKey, sData.id, sData.defaults || {});
 	$('#editlist_form').html(form);
 	$('#editlist_form :input').change( function() {FormDirty();} );   // DEBUG DEBUG DEBUG - fix here!!! WORK FUTURE
 
@@ -779,6 +778,15 @@ function MakeEditRow(aFlds,dValue, sInterpret, objEnv, ggParams,
   if (nWidth=="" ) { nWidth=defaultWidth + ""; }
   nHeight=cleanStr(aFlds.Height);
   if (nHeight=="") { nHeight=defaultHeight; }
+
+  //*** Config-driven dropdown: Type:"plist-<name>" gets its options from that same field
+  //*** definition's "Options" property (set server-side by GenerateJsonRecord, resolved from
+  //*** this eclass file's own top-level "plist-<name>" key) — same rendering path as the
+  //*** hardcoded list- aliases just below.
+  if (sFieldType.indexOf('plist-') === 0) {
+    sOpts = cleanStr(aFlds.Options);
+    sFieldType = 'list';
+  }
 
   //*** For most drop-down lists we process them the same way but with a different list of options...
   //*** Here we set the option string and then change the field type to simply 'list'

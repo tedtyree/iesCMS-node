@@ -149,6 +149,35 @@ page [#REQ-EDITFORM-01-01].
   with no `l` flag on any `SearchList` column at all, and there was no way to open a record from
   the list. Fixed the check to `indexOf('l')>=0` so a bare `Flags:"l"` now works too; existing
   `"sl"`-style flags are unaffected.
+- **New bug found/fixed, 2026-12-17** [#REQ-EDITFORM-01-10]: a new record's fields never
+  pre-populated from the eclass config's `Defaults` — `SetItem()` called `GenForm(sData.editfields,
+  sData.data, sData.PrimaryKey, sData.id, {})` with a **hardcoded empty object** as the defaults
+  argument (there was even a `// FUTURE: pass defaults from eclass*.cfg` comment sitting right next
+  to it). `GenerateJsonRecord` (`require/iesCommon.js`) didn't send `Defaults` to the browser at
+  all, so even a populated `Defaults` block in any eclass file was silently inert — a second,
+  independent bug, same symptom. Fixed both ends: `GenerateJsonRecord` now adds
+  `this.editlistj.i("Defaults")` to its response as `defaults`, and `SetItem()` passes
+  `sData.defaults || {}` instead of `{}` — `GenForm()`'s own default-matching logic (keyed, case-
+  insensitive, by field name) was already correct and needed no change once it actually received
+  real data.
+- **New feature ported, 2026-12-17** [#REQ-EDITFORM-01-11]: a config-driven dropdown mechanism —
+  a field whose `Type` is `plist-<name>` (e.g. `plist-status`) gets its option list from that same
+  eclass file's own top-level `<name>`-prefixed key (a comma-separated string of `value` or
+  `value:label` pairs, e.g. `plist-status:"Draft,Active,Archived"` or
+  `plist-atype:"Legal:Legal Ads,Jobs,RealEstate:Real Estate"`). This revises `#REQ-EDITFORM-01-06`,
+  which flagged `plist-<Name>` as unported and left it alone: the actual shape needed was
+  recovered from the old (.NET-era) CMS's real `EditClass-Classifieds` record (migrated data,
+  `jobjects.extra`, confirmed via direct inspection of the still-present old Docker DB — see root
+  `CLAUDE.md`'s "Secrets Setup" section for the current local dev DB) rather than guessed, and
+  turned out to already match the comma-separated `value`/`value:label` format `ParseOptsString()`
+  (added by `#REQ-EDITFORM-01-02`) already parses for `Type:list`/`lkup`/`class` — so this reuses
+  that exact rendering path rather than introducing a second dropdown implementation. Two-sided
+  fix: `GenerateJsonRecord` resolves any `plist-<name>` field's options server-side (so the
+  client never needs the raw eclass file) and attaches them to that field definition as
+  `Options`; `admin-editlist.js`'s `MakeEditRow()` detects the `plist-` prefix, reads `aFlds.Options`
+  into `sOpts`, and falls through into the same `sFieldType="list"` path the hardcoded
+  `list-status`/etc. aliases already use. First exercised by
+  `websites/upvnews/config/eclass-editclass-classifieds.cfg`'s `aType`/`Status` fields.
 
 ## Admin Richtext Editor — Jodit WYSIWYG + Image Upload [#REQ-RICHTEXT-01]
 

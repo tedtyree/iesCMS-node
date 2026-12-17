@@ -50,6 +50,16 @@ Copy `secrets_SAMPLE/server-PUBLIC-SAMPLE.cfg` → `secrets/server.cfg` and fill
 
 This is the **server-wide** secrets file (one per server, shared credentials). For **per-site** credentials (a single site's own API keys/tokens), see "Per-Site Secrets (`cms.SECRETS`)" below instead — different file, different folder, different loading mechanism.
 
+**Local dev database (this machine, 2026-12-17):** a dedicated Docker container, `iescms-db`
+(`postgres:16`, host port **5434**, data in the named volume `iescms-db-data`), created
+specifically for this platform's local dev — not shared with any other project. `DbConnect` in
+`secrets/server.cfg` points at it. (A prior container, `curavaunt-db` on port 5433, was reused
+from an unrelated project early on and caused confusing "Database error" failures across an
+entire session before anyone noticed `DbConnect` itself was missing/incomplete — don't resurrect
+it; `iescms-db` is the real one going forward.) Every site's database on this container is managed
+automatically by `iesDbInit.js` at startup — nothing to create by hand beyond the container itself
+and the `DbConnect` credentials.
+
 ---
 
 ## Key Architecture
