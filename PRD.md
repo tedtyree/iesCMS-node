@@ -633,6 +633,31 @@ used by anything still pointed at `Template:admin`):
   topbar only shows the current site's identity/status, no cross-site session switching —
   that would be a separate, larger feature with real access-control behind it).
 
+## Request Handling Must Survive a Bad Request [#REQ-CRASH-01]
+
+One shared Node process serves every site on the server — a crash in request handling for one
+site's visitor takes every other site down with it, not just that one request. Found concretely,
+2026-12-17: a request with a malformed path (a stray leading `//`, e.g. `//?mimic=mmm`) threw an
+uncaught `TypeError: Invalid URL` out of `cms.url = new URL(req.url, 'http://localhost')` in
+`app.js`'s `http.createServer` callback — nothing caught it, so it crashed the whole process.
+Surfaced by accident (a test script's own request), not a security scan, but the same thing would
+happen from any bot/scanner/bad link hitting that same URL shape in production.
+
+- **Root-cause fix** [#REQ-CRASH-01-01]: that specific `new URL()` call is now wrapped in
+  `try/catch` — a malformed path gets a `400 Bad Request` response instead of propagating
+  uncaught. Verified directly: resent the exact byte-for-byte request that crashed the process
+  before (a raw socket, since `curl` itself normalizes away a leading `//` before the request
+  ever reaches the server) and confirmed a clean `400` with the process staying up.
+- **Backstop for anything else like it** [#REQ-CRASH-01-02]: `process.on('uncaughtException', ...)`
+  and `process.on('unhandledRejection', ...)` now log and keep the process alive, rather than
+  letting *any* request-triggered exception (known or not yet discovered) take the whole server
+  down. Node's own docs caution that resuming "normal operation" after `uncaughtException` isn't
+  always safe (something mid-mutation when the exception hit could be left inconsistent) — but
+  for an HTTP server handling many independent, unrelated requests, logging and continuing is
+  still clearly better than crashing every other site's visitors over one bad request whose own
+  local state is moot anyway once that request has failed.
+- Both changes are in `app.js` only — no per-site or `cmsCommon` changes needed.
+
 ## Ideas
 
 - Make FlexJson object iterable + easy way to convert to a traditional JSON object

@@ -20,6 +20,26 @@ const { buildCommonHandlers, buildSiteCmdRegistry } = require('./require/cmdRegi
 const { resolveSiteConfigPath } = require('./require/resolveSiteConfig.js');
 const { clearRequireCacheUnderDir, clearRequireCacheForFile } = require('./require/hotReload.js');
 
+// Last-resort safety net [#REQ-CRASH-01]: this one Node process serves every site on the
+// server, so an uncaught exception or unhandled promise rejection anywhere in request handling
+// must never be allowed to crash it — that takes every other site down too, not just whichever
+// request triggered it. Confirmed concretely: a single request with a malformed URL (a stray
+// leading "//") threw an uncaught `TypeError: Invalid URL` out of `new URL(req.url, ...)` in the
+// http.createServer callback below, with nothing catching it, and killed the whole process.
+// That specific case is also fixed at its source (see the try/catch around that `new URL()`
+// call) — this is the backstop for any other request-triggered exception, known or not. Node's
+// own docs caution that resuming "normal operation" after uncaughtException isn't always safe
+// (something mid-mutation when the exception hit could be left inconsistent) — but for an HTTP
+// server handling many independent, unrelated requests, logging and continuing is still far
+// better than taking down every other site's visitors over one bad request whose own local
+// state is now moot anyway.
+process.on('uncaughtException', (err) => {
+    console.log('[FATAL-CAUGHT] Uncaught exception (process kept alive): ' + (err && err.stack ? err.stack : err));
+});
+process.on('unhandledRejection', (reason) => {
+    console.log('[FATAL-CAUGHT] Unhandled promise rejection (process kept alive): ' + (reason && reason.stack ? reason.stack : reason));
+});
+
 var httpQueryId = 0;
 
 var websiteEngines = {};
@@ -532,7 +552,16 @@ http.createServer(async (req, res) => {
 
       //const { method, url, headers } = req;
       const q = 'z'; //url.parse(req.url,true).query;
-      cms.url = new URL(req.url, 'http://localhost');
+      // A malformed path (e.g. a stray leading "//") throws here — confirmed via
+      // "TypeError: Invalid URL" on req.url "//?mimic=mmm". Respond 400 and stop, rather than
+      // letting it escape uncaught (see the global safety net above, [#REQ-CRASH-01]).
+      try {
+            cms.url = new URL(req.url, 'http://localhost');
+      } catch (urlErr) {
+            res.writeHead(400, { 'Content-Type': 'text/plain' });
+            res.end('400 Bad Request');
+            return;
+      }
       cms.SERVER = serverCfg;
       cms.secretsFolder = serverSecretsFolder;
       cms.req = req;
