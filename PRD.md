@@ -658,6 +658,35 @@ happen from any bot/scanner/bad link hitting that same URL shape in production.
   local state is moot anyway once that request has failed.
 - Both changes are in `app.js` only — no per-site or `cmsCommon` changes needed.
 
+## Case-Insensitive & Reorganized Page Lookup [#REQ-CASEPAGE-01]
+
+`website_engine.js`'s page-file lookup (`CreateHtml()`) is an exact `fs.existsSync()` match —
+case-sensitive on Linux (production) even though Windows local dev masks that, and with no
+concept of a page having moved under a subject-folder prefix. Both gaps surfaced migrating `mmm`
+(mastermathmentor.com): thousands of old links/bookmarks/search-engine-cached URLs use every
+casing imaginable for the same page, and many never carried the page's `/calc/`-style old
+subfolder segment at all (a flat `/abcalc.ashx`, not `/calc/abcalc.ashx`) — the Legacy
+`.ashx`-redirect gatekeeper only strips the extension/configured prefix, it doesn't know a page
+moved or that casing varies. Two new opt-in `site.jfx`/`site.cfg` flags, both default-off (zero
+behavior change for every other site):
+
+- **`CaseInsensitivePages: true`** [#REQ-CASEPAGE-01-01] — lowercases the page filename (not
+  `cms.pageId` itself, so anything else keyed off pageId downstream still sees the URL's real
+  case) before the lookup, so `/calc/RUReady`, `/calc/RuReady`, `/calc/ruready` all resolve to one
+  real, lowercase-named file regardless of which casing the inbound link used.
+- **`LegacyPagePrefixes: ["calc_"]`** [#REQ-CASEPAGE-01-02] — if the plain page name isn't found,
+  retries it under each listed prefix in order (e.g. `abcalc` -> `calc_abcalc`) until one exists.
+  Deliberately **not** a maintained old-name -> new-name table — explicitly rejected as an
+  approach (a hidden map "all over the place" to keep in sync is its own maintenance burden,
+  exactly the kind of thing that silently rots). This has nothing per-page to maintain at all:
+  the answer is just "which file actually exists on disk," so a page added or renamed under one of
+  these prefixes later works automatically, with no corresponding table entry to remember.
+- First real use: `mmm`'s ~90 old `/calc/<ashx-or-flat>`-style links (absolute and relative, with
+  and without a `/calc/` segment) all resolve correctly after renaming the 58 affected pages to
+  `calc_<name>.cfg` and setting both flags — verified end-to-end through the full redirect chain
+  for both link styles, plus confirmed a genuinely nonexistent page still 404s (the fallback
+  doesn't swallow real 404s).
+
 ## Ideas
 
 - Make FlexJson object iterable + easy way to convert to a traditional JSON object

@@ -324,11 +324,45 @@ class webEngine {
         if (fileType=='html') {
             cms.resultType = 'html';
             cms.mimeType = 'text/html';
-            cms.fileFullPath = cms.FindFileInFolders(filePath + '.cfg',
+            // CaseInsensitivePages (opt-in, site.jfx/site.cfg — default false, zero behavior
+            // change for every other site): the page-file lookup below is otherwise an exact
+            // fs.existsSync() match, so it's case-sensitive on Linux even though Windows local
+            // dev masks that. A site whose old URLs (e.g. redirected-but-still-mixed-case
+            // "/calc/RUReady" -> "/calc/RUReady.cfg" after Legacy .ashx-redirect only strips the
+            // extension, not the casing) needs to match a single, consistently-lowercased page
+            // file regardless of the incoming URL's case can set this instead of needing every
+            // inbound link/bookmark/search-engine-cached URL to already use the exact case on
+            // disk. Only the page-file name is lowercased here, not cms.pageId itself (anything
+            // else keyed off pageId downstream still sees the URL's real case).
+            let pageFileName = filePath + '.cfg';
+            if (cms.SITE.getBool('CaseInsensitivePages', false)) { pageFileName = pageFileName.toLowerCase(); }
+            cms.fileFullPath = cms.FindFileInFolders(pageFileName,
                 cms.getParamStr("PageFolder"),
                 cms.getParamStr("CommonPageFolder")
                 );
-                
+
+            // LegacyPagePrefixes (opt-in, site.jfx/site.cfg — default none, zero behavior change
+            // for every other site): a plain page name not found on its own (e.g. "abcalc" from
+            // an old un-prefixed link like /abcalc.ashx) is retried under each listed prefix in
+            // order (e.g. "calc_abcalc") until one actually exists on disk. Deliberately not a
+            // maintained old-name -> new-name table — there's nothing to keep in sync; it just
+            // tries the few subject-folder prefixes a site's pages got reorganized under, and
+            // whichever file is actually there (now or in the future) is what's served.
+            if (!cms.fileFullPath) {
+                const legacyPrefixesNode = cms.SITE.i('LegacyPagePrefixes');
+                if (legacyPrefixesNode && legacyPrefixesNode.jsonType === 'array') {
+                    for (const p of legacyPrefixesNode) {
+                        const prefix = (p && typeof p.toStr === 'function') ? p.toStr('') : '';
+                        if (!prefix) { continue; }
+                        cms.fileFullPath = cms.FindFileInFolders(prefix + pageFileName,
+                            cms.getParamStr("PageFolder"),
+                            cms.getParamStr("CommonPageFolder")
+                            );
+                        if (cms.fileFullPath) { break; }
+                    }
+                }
+            }
+
             if (!cms.fileFullPath) {
                 // We didn't find the file - respond with a real 404 instead of rejecting
                 // into app.js's generic SERVER ERROR catch-all (which always sends HTTP
