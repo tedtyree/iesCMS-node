@@ -3264,7 +3264,8 @@ class iesCommonLib {
                 FieldList.forEach(p2 => {
                     if (p2cnt > 0) { qry.append(" OR "); }
                     p2cnt = p2cnt + 1;
-                    qry.append(p2 + " LIKE '%" + p1.replace(/'/g, "''") + "%'");
+                    // Postgres: LIKE on a non-text column errors, and LIKE is case-sensitive - see #REQ-EDITFORM-01-12
+                    qry.append(p2 + "::text ILIKE '%" + p1.replace(/'/g, "''") + "%'");
                 }); // End foreach (p2 in FieldList)
             }); // End foreach (p1 in SearchList)
             qry.append(")");
@@ -4300,6 +4301,7 @@ class iesCommonLib {
 
     toBool(sObj, nDefault = false) {
         try {
+          if (sObj === null || sObj === undefined) { return nDefault; } // typeof null/undefined is never the string "null" - a case "null" branch can never match - see #REQ-EDITFORM-01-12
           switch (typeof sObj) {
             case "boolean":
                 return sObj;
@@ -4313,8 +4315,6 @@ class iesCommonLib {
                     default: // t, true, 1, or any non-blank stringn = TRUE
                         return true;
                 }
-            case "null":
-                return nDefault;
             default: // any non-null object = TRUE
                 return true;
             }

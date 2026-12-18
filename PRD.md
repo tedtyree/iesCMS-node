@@ -178,6 +178,34 @@ page [#REQ-EDITFORM-01-01].
   into `sOpts`, and falls through into the same `sFieldType="list"` path the hardcoded
   `list-status`/etc. aliases already use. First exercised by
   `websites/upvnews/config/eclass-editclass-classifieds.cfg`'s `aType`/`Status` fields.
+- **Bug fix, 2026-12-17** [#REQ-EDITFORM-01-12]: the admin edit-list Search box and History
+  checkbox had no effect on any eclass screen, for two independent reasons, both fixed:
+  1. **Field-name mismatch**: `cmsCommon/pages/admin-edit-wide.cfg`'s search/history inputs were
+     named `fltSearch`/`fltHistory`, but `GenerateJsonData()` reads `FormOrUrlParam("search")` /
+     `FormOrUrlParam("history")` — the posted field names never matched what the backend looked
+     for, so both were silently ignored. Renamed to `search`/`history` (the `id` attributes, used
+     by `admin-editlist.js`'s jQuery selectors, were left unchanged). The same `fltHistory` naming
+     bug existed in `cmsCommon/pages/admin-editlist-wide.cfg` (the page `admin-edit.cfg?eclass=...`
+     renders — e.g. the Users screen at `admin-edit?eclass=edit-members`) and was fixed there too.
+  2. **`toBool()` dead code**, `require/iesCommon.js`: `typeof null` is always the string
+     `"object"` in JavaScript, never `"null"` — so `toBool()`'s `case "null": return nDefault;`
+     branch could never execute. When the History param was absent (checkbox unchecked, or any
+     other missing/optional boolean param read via `toBool()`), the value fell through to
+     `default: return true`, i.e. a missing value was silently treated as `true` instead of the
+     caller's default. For `historyFlag` specifically this meant Archived records always showed,
+     regardless of the checkbox. Fixed by checking `sObj === null || sObj === undefined` before
+     the `typeof` switch instead of relying on the unreachable case label.
+  Once search actually reached the server (after fix 1), two further Postgres-specific bugs in
+  `MakeSearch()` surfaced and were fixed in the same pass:
+  3. `LIKE` against a non-text column (e.g. `ObjID` bigint, `aDate` timestamp) raises
+     `operator does not exist: bigint ~~ unknown` in Postgres — unlike the old SQL Server-era
+     system, which allowed this. Fixed by casting every searched column to text:
+     `col::text LIKE ...`.
+  4. Postgres's `LIKE` is case-sensitive by default (the old system's collation was not), so a
+     search for `"GREEN"` would never match a stored `"Green ..."` value. Switched to Postgres's
+     `ILIKE` for a case-insensitive match, consistent with "PostgreSQL only" (see root CLAUDE.md).
+  All four verified end-to-end against the real local DB (test rows per status, both the
+  Classifieds and Users/`edit-members` eclass screens) before being reported as fixed.
 
 ## Admin Richtext Editor — Jodit WYSIWYG + Image Upload [#REQ-RICHTEXT-01]
 
