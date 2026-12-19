@@ -9,6 +9,75 @@ var gUserEntersNewKey=true;
 // documented, so we track our own mapping instead of relying on it.
 var joditInstances={};
 
+// ensureJoditTableFloatControls: adds "Float left"/"Float right" toggle buttons to the popup
+// toolbar Jodit shows when a table/cell is selected (...popup.cells — an array Jodit itself
+// builds at script-load time, already holding its own built-in controls like valign/addcolumn/
+// addrow/deleteTable). Pushed onto that array from here rather than patched into the vendored
+// cmsCommon/src/vendor/jodit/jodit.min.js file itself, so a future Jodit version bump there needs
+// no re-patching.
+//
+// IMPORTANT: this vendored build (v4.22.3) does NOT expose "Jodit.Config" publicly at all — only
+// internal webpack modules reference the Config class directly. The one confirmed-real public
+// static is "Jodit.defaultOptions", a lazy-singleton getter (`e.__defaultOptions ||
+// (e.__defaultOptions = new e)`) whose own constructor never own-sets `.popup`, so
+// `Jodit.defaultOptions.popup` resolves via the prototype chain to the exact same shared `popup`
+// object every other internal module reads — mutating `.cells` here is globally visible the same
+// way patching Config.prototype would have been. (A first attempt at this used
+// "Jodit.Config.prototype.popup.cells", which is silently undefined in this build — the guard
+// below returned early every time, adding nothing, with no visible error.)
+//
+// Each control's exec(editor, target) is called with `target` already the selected <table>
+// element (confirmed in the vendored build: the cell-selection plugin resolves the closest
+// <table> before firing "showPopup", not just the clicked cell) — no DOM traversal needed here.
+//
+// Float + margin are plain inline styles written straight onto the saved <table> (baked into the
+// richtext field's HTML on Save, not a stylesheet rule) — deliberately so no site-wide CSS file
+// needs to exist, or be remembered, for a floated table to render correctly on any site. Each
+// button is a toggle, mirroring Jodit's own built-in "headerrow" control: clicking the active one
+// again clears the float (satisfies "turn the float off" with no separate button needed);
+// clicking the other one switches directly from one side to the other.
+function ensureJoditTableFloatControls() {
+	if (typeof Jodit === 'undefined' || !Jodit.defaultOptions || !Jodit.defaultOptions.popup || !Jodit.defaultOptions.popup.cells) { return; }
+	var cells = Jodit.defaultOptions.popup.cells;
+	if (cells.some(function (c) { return c && c.name === 'floatleft'; })) { return; } // already added
+
+	function setTableFloat(table, value) {
+		table.style.float = value;
+		// A floated table with no margin runs text right up against it — these gutters are a
+		// reasonable default "frame" look, not a precise match to any one existing article.
+		table.style.margin = value === 'left' ? '0 15px 10px 0'
+			: value === 'right' ? '0 0 10px 15px'
+			: '';
+	}
+
+	// Deliberately NOT icon:"left"/"right" — those are the exact icon names the built-in "align"
+	// control (cell text-align) already uses, which is why the first version of these buttons
+	// looked identical to the text-align icons. Jodit's Icon.getIcon() passes through literal
+	// inline SVG markup as-is (`if (/<svg/i.test(t)) return t;` — confirmed in the vendored
+	// build), so no icon-registration step is needed; these two arrow glyphs are written in the
+	// same stroke style as Jodit's own bundled icons (viewBox 0 0 24 24, stroke="currentColor",
+	// stroke-width 2.5) so they read as native rather than a mismatched add-on.
+	var ARROW_LEFT_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M12 5l-7 7 7 7"/></svg>';
+	var ARROW_RIGHT_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5l7 7-7 7"/></svg>';
+
+	cells.push(
+		{
+			name: 'floatleft',
+			icon: ARROW_LEFT_SVG,
+			tooltip: 'Float table left (click again to remove)',
+			isActive: function (editor, target) { return target && target.style && target.style.float === 'left'; },
+			exec: function (editor, target) { setTableFloat(target, target.style.float === 'left' ? '' : 'left'); }
+		},
+		{
+			name: 'floatright',
+			icon: ARROW_RIGHT_SVG,
+			tooltip: 'Float table right (click again to remove)',
+			isActive: function (editor, target) { return target && target.style && target.style.float === 'right'; },
+			exec: function (editor, target) { setTableFloat(target, target.style.float === 'right' ? '' : 'right'); }
+		}
+	);
+}
+
 $.extend({
   getUrlVars: function(){
     var vars = [], hash;
@@ -246,6 +315,7 @@ function SetItem(sData,sItem) {
        $textareas.each(function () {
 	     if (this.id.substring(0,3)=='rt_') {
 		  		try {
+					ensureJoditTableFloatControls();
 					var jodit = Jodit.make('#' + this.id, {
 						uploader: {
 							url: '/runcmd?cmd=admin/uploadImage',
@@ -254,6 +324,18 @@ function SetItem(sData,sItem) {
 							// reads from the parsed multipart body (files.file).
 							filesVariableName: function () { return 'file'; },
 							error: function (e) { alert('Image upload failed: ' + (e && e.message ? e.message : e)); }
+						},
+						// Setting filebrowser.ajax.url is what makes the Image-insert dialog show
+						// a "Browse" tab at all (confirmed in the vendored jodit.min.js itself —
+						// see cmsCommon/cmd/admin/browseImages_admin.js's header comment for how).
+						// filebrowser.permissions.url is checked separately/literally (it does
+						// NOT inherit from ajax.url the way items/folder do) — set it explicitly
+						// so the UI actually asks our connector what it's allowed to do and hides
+						// the Upload/Remove/Rename/Create-folder buttons our connector doesn't
+						// implement, instead of showing them and erroring on click.
+						filebrowser: {
+							ajax: { url: '/runcmd?cmd=admin/browseImages' },
+							permissions: { url: '/runcmd?cmd=admin/browseImages' }
 						}
 					});
 					jodit.value = $(this).val(); // seed from the textarea's current content
