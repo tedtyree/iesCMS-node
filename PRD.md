@@ -440,6 +440,8 @@ To support this without changing the JWT payload, secret, or expiry:
 - A "user manages their own record" cmd handler (e.g. self-service change-password) uses `auth:'user'` and must key every query off `cms.user.userid` from the session — never an id supplied in the request body [#REQ-AUTH-02-05]
 - `minViewLevel` on a page header is enforced automatically by the website engine: below-level requests redirect to the site's login page (deep-link preserved), or get a JSON `401` if the page header sets `noRedirect:true` [#REQ-AUTH-02-06]
 - No password complexity rules exist beyond a minimum length check (currently 6 characters, enforced server-side) — client-side checks are UX-only and never authoritative [#REQ-AUTH-02-07]
+- Login id/email matching is case-insensitive (`LOWER(loginid)=LOWER(...)` / `LOWER(userEmail)=LOWER(...)`, both the normal login query and the bdadmin backdoor query in `SessionLogin()`, `require/iesCommon.js`) [#REQ-AUTH-02-08]
+  - **Known future issue, not yet addressed**: `users.loginid`'s uniqueness index (`CREATE UNIQUE INDEX ... ON users (loginid)`, `cmsCommon/db/table-users.sql`) is still case-sensitive, and nothing enforces case-insensitive uniqueness when a user is created (the admin eclass's `UniqueCheck` config key isn't actually implemented anywhere in `saveRecord_admin.js`) — so `Bob` and `bob` can still both exist as separate accounts today, and a case-insensitive login would then match whichever row Postgres' unordered `SELECT` happens to return first. Revisit if this ever causes a real collision; the likely fix is a case-insensitive unique index (`CREATE UNIQUE INDEX ... ON users (LOWER(loginid))`) plus actually implementing `UniqueCheck` in the save handler.
 
 ## OTP Phone Verification (Telnyx) [#REQ-OTP-01]
 

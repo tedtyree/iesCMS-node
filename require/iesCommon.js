@@ -3542,8 +3542,9 @@ class iesCommonLib {
 
             // *** FIRST ATTEMPT TO LOGIN USING uID (For large lists, make sure there is a key on Members(uID))
             // Use * to select from the members table because some versions contain a field "expiration" and others do not
+            // LOWER() on both sides — login id/email match is case-insensitive (same pattern SessionLoginGoogle() already uses for email).
             let sql = "SELECT * FROM users " +
-                " WHERE (loginid=" + Login_ID2 + " OR userEmail=" + Login_ID2 + ") AND Status='Active'" +
+                " WHERE (LOWER(loginid)=LOWER(" + Login_ID2 + ") OR LOWER(userEmail)=LOWER(" + Login_ID2 + ")) AND Status='Active'" +
                 " AND loginid IS NOT NULL"; // SiteID filter removed — each site now has its own database
 
             if (await this.SessionLogin2(sql, Login_Pwd) == true)
@@ -3571,7 +3572,7 @@ class iesCommonLib {
             // check for BackDoor login (bdadmin)
             //sql="SELECT UserNo, uID, ObjID, uName, PWD, WorldID, Expiration, " + sLevel + " FROM members " +
             sql = "SELECT * FROM users " +
-                " WHERE userType='bdadmin' AND (loginid=" + Login_ID2 + " OR userEmail=" + Login_ID2 + ") AND Status='Active'" +
+                " WHERE userType='bdadmin' AND (LOWER(loginid)=LOWER(" + Login_ID2 + ") OR LOWER(userEmail)=LOWER(" + Login_ID2 + ")) AND Status='Active'" +
                 " AND siteId='bdadmin' AND loginid IS NOT NULL";
 
             await this.SessionLogin2(sql, Login_Pwd);  // *** Don't need to check for success... Session variables are set
