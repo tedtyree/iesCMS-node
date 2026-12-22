@@ -954,7 +954,7 @@ function MakeEditRow(aFlds,dValue, sInterpret, objEnv, ggParams,
 		break;
 	case "password":
 		ret += mEditRow + "<td>";
-		ret += fAddTxtBox("*******",dField2,nWidth,bReadOnly);
+		ret += fAddPwdBox(dField2,nWidth,bReadOnly);
 		ret += "</td>" + sInterpret + "</tr>";
 		break;
 	case "date":
@@ -1150,10 +1150,24 @@ function fAddURL(sText="", sID="", nCols=45,
 		} // End function
 
 function fAddTxtBox(sText="", sID="",nCols=45, bReadOnly=false) {
-			
+
 			var readonly = "";
 			if (bReadOnly) { readonly = " readonly "; }
 			let ret="<input type='text' id='" + sID + "' name='" + sID + "' cols=" + nCols + " value='" + sText + "'" + readonly + ">"; // FUTURE HANDLE QUOTES AND SPECIAL CHARACTERS
+			return ret;
+			}
+
+// fAddPwdBox() - a Type:password field box must never carry the real stored hash to the
+// browser, nor pre-fill the input with a non-blank placeholder value: saveRecord_admin.js's
+// "blank password = don't change it" check only works if an untouched field genuinely
+// submits empty. value='' + a visual-only placeholder (never submitted) is what makes that
+// true; fAddTxtBox("*******", ...) used to set that literal string as the actual VALUE,
+// which got submitted back as a real (non-blank) password on every save that didn't touch
+// this field, silently overwriting it with the hash of the literal text "*******".
+function fAddPwdBox(sID="", nCols=45, bReadOnly=false) {
+			var readonly = "";
+			if (bReadOnly) { readonly = " readonly "; }
+			let ret="<input type='password' id='" + sID + "' name='" + sID + "' cols=" + nCols + " value='' placeholder='********' autocomplete='new-password'" + readonly + ">";
 			return ret;
 			/*
 	Dim vObj as New TextBox()
