@@ -217,14 +217,23 @@ function ReturnSearch(sData) {
 						let field = (k.Field + '').replace(/\`/g,'');
 						let j = row[field] !== undefined ? row[field] : row[field.toLowerCase()];
 						if (j) { j = j + ''; } else { j = ''; }
-						if (k.Flags && k.Flags.toLowerCase().indexOf('l')>=0) {
+						let flagsLower = k.Flags ? k.Flags.toLowerCase() : '';
+						if (flagsLower.indexOf('l')>=0) {
 							link2a = link1a;
 							link2b = link1b;
 						} else {
 							link2a = "";
 							link2b = "";
 						}
-						newHtml += '<td>' + link2a + $('<div>').text(j).html() + link2b + '</td>';
+						if (flagsLower.indexOf('u')>=0 && j) {
+							// Field value is a URL, not display text - render a safe "View" link
+							// (href attribute-escaped via jQuery, not HTML-escaped as text) instead
+							// of showing the raw URL string.
+							let viewLink = $('<a>', { href: j, target: '_blank', text: 'View' });
+							newHtml += '<td>' + viewLink.prop('outerHTML') + '</td>';
+						} else {
+							newHtml += '<td>' + link2a + $('<div>').text(j).html() + link2b + '</td>';
+						}
 					};
 					newHtml += '</tr>';
 					rows=rows +1;

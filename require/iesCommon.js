@@ -1860,7 +1860,10 @@ class iesCommonLib {
                                 jjValue = "";
                                 break;
                             case "pagelink":
-                                jjValue = "<a href='/" + fileNameNoExtension + "' target='_blank'>View</a>";
+                                // Bare URL, not an <a> tag - admin-editlist.js's grid always
+                                // HTML-escapes cell text; a SearchList field flagged "u" is
+                                // rendered as a "View" link built from this URL instead.
+                                jjValue = "/" + fileNameNoExtension;
                                 break;
                         }
                         jjFile.add(jjValue, fldName);
