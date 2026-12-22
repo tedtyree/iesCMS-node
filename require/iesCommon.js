@@ -1,7 +1,8 @@
 //iesCommonLib
 // NOTE: This library/class is used to create the cms object.  Therefore all methods are accessible through the cms object
 const StringBuilder = require("string-builder");
-const { existsSync, readFileSync, appendFileSync, mkdirSync, fstat } = require('fs');
+const { existsSync, readFileSync, appendFileSync, mkdirSync, fstat, readdirSync, statSync } = require('fs');
+const path = require('path');
 const FlexJson = require('./FlexJson/FlexJsonClass.js');
 const iesSpamFilter = require('./iesSpamFilter/iesSpamFilterClass.js');
 const { connect } = require("http2");
@@ -1768,114 +1769,189 @@ class iesCommonLib {
             await this.db.Close();
         } // end function
 
-        // FUTURE: first parameter "ret" is no longer a StringBuilder. This is expecting a JSON object to be generated.
+        // GenJsonFromMasterFiles() - list counterpart for the file-backed eclass path
+        // (MasterFiles defined): the folder of *.cfg files (e.g. a site's own /pages
+        // folder) IS the list of records - there is no DB table to query. By default this
+        // only derives pageid from the filename and a last-modified timestamp from a
+        // stat() call - it does NOT open/parse every file's [[{header}]], keeping a page
+        // list cheap even with hundreds of pages. Set IncludeJsonHeader:true on a
+        // MasterFiles entry if a SearchList column genuinely needs a header field (slower
+        // - opens every file on every list request).
         GenJsonFromMasterFiles(ret, MstrFiles, SearchFields, idOverride = "", eClassOverride = "", includeHeader = true)
         {
+            if (this.EditFormSecurityLevel() <= 0)
+            {
+                ret.ReturnJson.error = "ERROR: Permission denied.";
+                if (this.debugMode > 0) { ret.ReturnJson.error += " [UserLevel=" + this.user.userLevel + "]"; }
+                return;
+            }
+
             let rData = new FlexJson("[]");
             let tTags = new FlexJson("{}");
-            var jjFile;
             let fileCount = 0;
 
-            // This loop allows for multiple MaterFile folders - which is why the MasterFiles is an array
-            for (const MstrFile of MstrFiles) // foreach
-            {
-                // Get a list of files in the specified folder
-                let readPath = "";
-                let prefix = "";
-                let ext = ""; 
-                let FileNameField = "";
-                let hasHeader = false;
-                readPath = MstrFile.getStr("FolderPath");
-                prefix = MstrFile.getStr("FilePrefix").trim();
-                ext = MstrFile.getStr("FileExt").trim().toLowerCase();
-                FileNameField = MstrFile.getStr("FileNameField").trim();
-                hasHeader = MstrFile.getBool("IncludeJsonHeader");
-                tTags.add(this.SITE.PageFolder, "pageFolder");
-                tTags.add(this.SITE.ContentFolder, "contentFolder");
-                tTags.add(this.SITE.TemplateFolder, "templateFolder");
-                readPath = this.ReplaceStringTags(readPath, tTags, true, "{{", "}}");
-                //ret.ReturnJson.error = "DEBUG: path=" + readPath + "\\" + prefix + "*" + ext + "  " ;
+            tTags.add(this.getParamStr("PageFolder"), "pageFolder");
+            tTags.add(this.getParamStr("ContentFolder"), "contentFolder");
+            tTags.add(this.getParamStr("TemplateFolder"), "templateFolder");
+            tTags.add(this.getParamStr("baseFolder"), "baseFolder");
 
-                if (readPath != "")
+            const searchFieldsArr = SearchFields.toJsonArray() || [];
+
+            // This loop allows for multiple MasterFile folders - which is why MasterFiles is an array
+            for (const MstrFile of (MstrFiles.toJsonArray() || [])) // foreach
+            {
+                let readPath = this.ReplaceStringTags(MstrFile.getStr("FolderPath"), tTags, true, "{{", "}}");
+                let prefix = MstrFile.getStr("FilePrefix").trim();
+                let ext = MstrFile.getStr("FileExt").trim().toLowerCase();
+                let hasHeader = MstrFile.getBool("IncludeJsonHeader");
+
+                if (readPath == "" || !existsSync(readPath)) { continue; } // readPath is missing
+
+                let fileNames;
+                try { fileNames = readdirSync(readPath); } catch (eDir) { continue; }
+
+                for (const fileName of fileNames) // foreach
                 {
-                    // got to here zzzz
-                    if (Directory.Exists(readPath))
+                    if (ext && path.extname(fileName).toLowerCase() != ext) { continue; }
+                    if (prefix.length > 0 && fileName.toLowerCase().indexOf(prefix.toLowerCase()) != 0) { continue; }
+
+                    const fullPath = readPath + "/" + fileName;
+                    let stat;
+                    try { stat = statSync(fullPath); } catch (eStat) { continue; }
+                    if (!stat.isFile()) { continue; } // skip subfolders
+
+                    fileCount++;
+                    //we need the title without the prefix/ext
+                    let fileNameNoExtension = path.basename(fileName, path.extname(fileName));
+                    if (prefix.length > 0)
                     {
-                        let d = new DirectoryInfo(readPath);
-                        let Files = d.GetFiles(prefix + "*" + ext); //Getting cfg files	
-                        for (const file of Files) // foreach
-                        {
-                            //ret.ReturnJson.debug += "DEBUG:" + rData.jsonString;
-                            if (file.Extension.toLowerCase() == ext)
-                            {
-                                fileCount++;
-                                //ret.ReturnJson.debug += "DEBUG:[" + file.Name + "]";
-                                //we need the title without the prefix/ext
-                                let fileNameNoExtension = Path.GetFileNameWithoutExtension(file.Name);
-                                if (prefix.length > 0)
-                                {
-                                    if (Util.Left(fileNameNoExtension, prefix.Length).toLowerCase() == prefix.toLowerCase())
-                                    {
-                                        fileNameNoExtension = Util.Mid(fileNameNoExtension, prefix.Length + 1);
-                                    }
-                                }
-
-                                jjFile = new FlexJson("{}");
-  
-                                // Read [[header]] from file (if files contain headers)
-                                if (hasHeader) {
-                                    let fileHeader=Util.ReadJsonHeader(file.FullName);
-                                    for (fld of SearchFields) {
-                                        let fldName = fld.getStr("Field");
-                                        if (fileHeader.Contains(fldName)) {
-                                            jjFile[fldName].Value = fileHeader[fldName].Value;
-                                        } else {
-                                            let jjValue = "";
-                                            switch (fldName.toLowerCase()) {
-                                                case "pageid":
-                                                    jjValue = fileNameNoExtension;
-                                                    break;
-                                                case "type":
-                                                    jjValue = "webpage";
-                                                    break;
-                                                case "status":
-                                                    jjValue = "Active";
-                                                    break;
-                                                case "pageidx":
-                                                    jjValue = "";
-                                                    break;
-                                                case "pagelink":
-                                                    jjValue = "<a href='" + fileNameNoExtension + "'>View</a>";
-                                                    break;
-                                            }
-                                            jjFile.add(jjValue, fldName);
-                                        }
-                                    }
-                                }
-
-                                // FUTURE: use SearchList to create fields in jjFile.
-
-                                // Add file to list
-                                rData.add(jjFile);
-                                jjFile = null;
-                            }
-                        }
+                        fileNameNoExtension = fileNameNoExtension.substring(prefix.length);
                     }
-                } // readPath is not missing
+
+                    let jjFile = new FlexJson("{}");
+
+                    // Read [[header]] from file (if files contain headers)
+                    let fileHeader = null;
+                    if (hasHeader) {
+                        fileHeader = this.LoadHtmlFile(fullPath, null, "", -1).jsonHeader;
+                    }
+
+                    for (const fld of searchFieldsArr) {
+                        let fldName = fld.getStr("Field");
+                        if (fileHeader && fileHeader.contains(fldName)) {
+                            jjFile.add(fileHeader.i(fldName), fldName);
+                            continue;
+                        }
+                        let jjValue = "";
+                        switch (fldName.toLowerCase()) {
+                            case "pageid":
+                                jjValue = fileNameNoExtension;
+                                break;
+                            case "lastmodified":
+                                jjValue = stat.mtime.toISOString();
+                                break;
+                            case "type":
+                                jjValue = "webpage";
+                                break;
+                            case "status":
+                                jjValue = "Active";
+                                break;
+                            case "pageidx":
+                                jjValue = "";
+                                break;
+                            case "pagelink":
+                                jjValue = "<a href='/" + fileNameNoExtension + "' target='_blank'>View</a>";
+                                break;
+                        }
+                        jjFile.add(jjValue, fldName);
+                    }
+
+                    // Add file to list
+                    rData.add(jjFile);
+                } // foreach fileNames
             } // foreach MasterFiles
-            //ret.ReturnJson.debug += "DEBUG +++++++++" + rData.jsonString + "++++++++";
+
             let jret = new FlexJson("{}");
-            if (fileCount == 0)
-            {
-                jret.add("no files found", "msg");
-            }
-            else
-            {
-                jret.add("success", "msg");
-            }
+            jret.add(fileCount == 0 ? "no files found" : "success", "msg");
+            jret.add(this.FormOrUrlParam("draw"), "draw"); // Return the DRAW id sent in the request (used to sync results)
+            jret.add(fileCount, "recordsTotal");
+            jret.add(fileCount, "recordsFiltered");
             jret.add(rData, "data");
             ret.ReturnJson = jret;
             return;
+        }
+
+        // GenRecordFromMasterFiles() - single-record counterpart to GenJsonFromMasterFiles():
+        // loads one page's real [[{header}]] + body straight from its file on disk (the
+        // file IS the record - there is no DB row to SELECT). id="*new*" returns an empty
+        // record (same contract as the SQL path) so the form opens with just the eclass's
+        // Defaults filled in.
+        GenRecordFromMasterFiles(ret, MstrFiles, EditFields, PrimaryKey, id)
+        {
+            if (this.EditFormSecurityLevel() <= 0)
+            {
+                ret.ReturnJson.error = "ERROR: Permission denied.";
+                if (this.debugMode > 0) { ret.ReturnJson.error += " [UserLevel=" + this.user.userLevel + "]"; }
+                return;
+            }
+
+            let retRecord = new FlexJson("{}");
+            const isNew = (('' + id).toLowerCase() == "*new*");
+
+            if (!isNew) {
+                // id ends up directly in a filesystem path below - guard against path
+                // traversal or anything that isn't a plain filename segment.
+                if (!/^[a-zA-Z0-9_-]+$/.test(id)) {
+                    ret.ReturnJson.error = "ERROR: Invalid page id. [err-pg-001]";
+                    return;
+                }
+
+                let tTags = new FlexJson("{}");
+                tTags.add(this.getParamStr("PageFolder"), "pageFolder");
+                tTags.add(this.getParamStr("ContentFolder"), "contentFolder");
+                tTags.add(this.getParamStr("TemplateFolder"), "templateFolder");
+                tTags.add(this.getParamStr("baseFolder"), "baseFolder");
+
+                let found = false;
+                for (const MstrFile of (MstrFiles.toJsonArray() || []))
+                {
+                    let folder = this.ReplaceStringTags(MstrFile.getStr("FolderPath"), tTags, true, "{{", "}}");
+                    let ext = MstrFile.getStr("FileExt").trim().toLowerCase() || ".cfg";
+                    let prefix = MstrFile.getStr("FilePrefix").trim();
+                    let contentField = MstrFile.getStr("Field").trim(); // e.g. "WikiHTML" - the body, not a header key
+                    let fullPath = folder + "/" + prefix + id + ext;
+
+                    if (existsSync(fullPath)) {
+                        found = true;
+                        let loaded = this.LoadHtmlFile(fullPath, null, "", -1);
+                        for (const fldDef of (EditFields.toJsonArray() || [])) {
+                            const fieldName = fldDef.getStr('Field').replace(/`/g, '').trim();
+                            if (!fieldName) { continue; }
+                            if (fieldName.toLowerCase() === PrimaryKey.toLowerCase()) {
+                                retRecord.add(id, fieldName);
+                            } else if (contentField && fieldName.toLowerCase() === contentField.toLowerCase()) {
+                                retRecord.add(loaded.content, fieldName);
+                            } else {
+                                retRecord.add(loaded.jsonHeader.i(fieldName), fieldName);
+                            }
+                        }
+                        break;
+                    }
+                }
+                if (!found) {
+                    ret.ReturnJson.error = "ERROR: Page not found. [err-pg-003]";
+                    return;
+                }
+            }
+
+            let jret = new FlexJson("{}");
+            jret.add("success", "msg");
+            jret.add(retRecord, "data");
+            jret.add(EditFields, "editfields");
+            jret.add(this.editlistj.i("Defaults"), "defaults");
+            jret.add(PrimaryKey, "PrimaryKey");
+            jret.add(id, "id");
+            ret.ReturnJson = jret;
         }
 
         async GenerateJsonRecord(ret, idOverride = "", eClassOverride = "", includeHeader = true)
@@ -1896,12 +1972,6 @@ class iesCommonLib {
 
             this.LoadEditListIfNeeded();
             if (this.editlistconfig == "") { ret.ReturnJson.error = "ERROR: Config not found. [err4377]"; return; } // no need to display error because this should have been done in the admin-load-editconfig tag
-            /*if (this.editlistj.i("MasterFiles").length >= 1)
-            {
-                // If the objects are stored in data files as the 'master' copy... then use the data files as the master list of objects 
-                this.GenJsonFromMasterFiles(ret, this.editlistj.i("MasterFiles"), this.editlistj.i("SearchList"), idOverride, eClassOverride, includeHeader);
-                return;
-            }*/
             let EditFields = this.editlistj.i("EditFields");
             // Resolve plist-<name> field types: a field with Type:"plist-atype" gets its option
             // list from this eclass file's own top-level "plist-atype" key (a simple comma-
@@ -1920,6 +1990,18 @@ class iesCommonLib {
             let flags = this.editlistj.getStr("SpecialFlags").toLowerCase();
             let PrimaryKey = this.editlistj.getStr("PrimaryKey");
             let PrimaryKeyNumeric = this.editlistj.getBool("PrimaryKeyNumeric",false);
+
+            if (this.editlistj.i("MasterFiles").length >= 1)
+            {
+                // Pages (and similar) whose master copy is a file on disk, not a DB row -
+                // read the actual file instead of running a SELECT. Returns/checks its own
+                // permission level and must stay ahead of this.db.Open() below: a site with
+                // no databasename configured at all (cms.db undefined) is exactly the case
+                // this branch exists for.
+                this.GenRecordFromMasterFiles(ret, this.editlistj.i("MasterFiles"), EditFields, PrimaryKey, id);
+                return;
+            }
+
             let ThisTable = this.editlistj.getStr("Table");
             this.GetColumns(out,"EditFields");
 
@@ -1939,7 +2021,7 @@ class iesCommonLib {
                 {
                     let w = "SiteID='" + this.siteId + "'";
                     if (flags.indexOf("noworldid") >= 0) { w = ""; }
-                    
+
                     let wId = id;
                     let retRecord = new FlexJson("{}");
 
@@ -3432,10 +3514,23 @@ class iesCommonLib {
             // NEW BACKDOOR LOGIN...
             if (bdLogin == true)
             {
-                
+
                 // Create a fake user record...
                 let newUser = {userid:0,userLevel:9,loginid:Login_ID,userName:Login_ID,siteId: this.siteId };
                 this.userSignedIn(newUser);
+                return;
+            }
+
+            // Site has no database configured (no databasename in site.cfg) - there is no
+            // users table to look up, so fail cleanly here instead of crashing below on
+            // this.db.dbStr()/this.db.GetDataReader(). Non-truffle logins on a DB-less site
+            // always end up "not successful" (cms.user stays signed out), same outward result
+            // as a wrong password on a DB-backed site - just without the 500.
+            if (!this.db) {
+                await this.appLog('login-failed', 'alert', 'Failed login attempt (no DB configured for site): ' + Login_ID,
+                    { siteId: this.siteId, ip: this.clientIp || '', attempted_loginid: Login_ID,
+                      password_provided: !!Login_Pwd },
+                    'login');
                 return;
             }
 
