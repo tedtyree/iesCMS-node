@@ -119,24 +119,31 @@ $(document).ready(function(){
 
 	GetSearchFields();  //*** This will keep the form from thinking we entered a search.
 		
-	// Setup Header
-	/* $.post("/admin/EditWObj/EditList-Info.aspx",{ eclass: eClass },
-		function(data) { SetHeader(data); }); */
+	// Setup Header - the initial list/record query below must wait for this to finish
+	// (SetHeader sets the global SearchConfig that ReturnSearch()/OpenItem() both read):
+	// these used to fire as two independent, unordered AJAX calls, and whichever request
+	// happened to come back first decided whether SearchConfig was populated yet -
+	// SearchConfig losing that race threw "Cannot read properties of undefined (reading
+	// 'SearchList')" inside ReturnSearch's try/catch (silently logged, grid fell back to
+	// "No rows found"). Nesting the query inside SetHeader's own $.post callback below
+	// removes the race instead of guessing at a delay.
 	ts=new Date().getTime();
 	$.post("/runcmd?cmd=editlist-info&ts=" + ts,{ eclass: eClass },
-		function(data) { SetHeader(data); });
+		function(data) {
+			SetHeader(data);
 
-	// Query Initial
-	ShowPanel('loading');
-	if (urlObj=="") {
-	  SendSearch();
-	  FormClean();
-	  fSingleRecord=false;
-	  }
-	else {
-	  fSingleRecord=true;
-	  OpenItem(urlObj,"OBJ")
-	  }
+			// Query Initial
+			ShowPanel('loading');
+			if (urlObj=="") {
+			  SendSearch();
+			  FormClean();
+			  fSingleRecord=false;
+			  }
+			else {
+			  fSingleRecord=true;
+			  OpenItem(urlObj,"OBJ")
+			  }
+		});
  });
  
   function SetHeader(sData) {
