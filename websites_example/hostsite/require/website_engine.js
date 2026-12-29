@@ -366,7 +366,10 @@ class webEngine {
             //cms.minAdminLevel = cms.SITE.i("defaultMinAdminLevel").toNum(999);
             cms.setPermissionLevels();
             let minViewLevel = cms.HEADER.getNum("minViewLevel",cms.minViewLevel || 0);
-            if (cms.pageId.toLowerCase() != 'login') {
+            // Kept in sync with cmsCommon/require/website_engine.js's identical check — see its
+            // comment there for why LOGIN_PAGE's target page id is exempt too, not just "login".
+            let _loginPageId = cms.SITE.getStr('LOGIN_PAGE', 'login').toLowerCase();
+            if (cms.pageId.toLowerCase() != 'login' && cms.pageId.toLowerCase() != _loginPageId) {
                 if (cms.overrideMinViewLevel > minViewLevel) { minViewLevel = cms.overrideMinViewLevel; }
             }
             let minEditLevel = cms.HEADER.getNum("minEditLevel",cms.minEditLevel || 0);

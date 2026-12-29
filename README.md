@@ -83,6 +83,7 @@ Websites should each be their own git repository.
 - site.cfg contains core site parameters - update as needed
   - **TEMPORARY, during migration:** the file may instead be named `site.jfx`. Every place that loads it resolves through `require/resolveSiteConfig.js`, which checks `site.jfx` first, then falls back to `site.cfg`. If both exist for a site, `site.jfx` wins and `site.cfg` is ignored. This dual-lookup will be removed once all sites are migrated to `site.jfx`.
   - The parsed config is cached at server startup and kept fresh via a cheap per-request file-modified-time check (not a full re-parse every request) — editing a live site's `site.cfg`/`site.jfx` (e.g. the `OverrideMinViewLevel` "lock this site" trick) still takes effect on the very next request, no restart needed.
+  - For a "down for maintenance" splash page that still lets a logged-in owner browse the real site, see `CLAUDE.md`'s "Site Lock / Down for Maintenance Splash Page" section — it combines `OverrideMinViewLevel` with `LOGIN_PAGE` pointed at a dedicated splash page instead of the login form.
 - For development purposes they can be included in the websites/ folder but are ignored by the parent git repository.
 - Restart the iesCMS app so that it sees the website config (and optional .js) —
   **or**, if `AdminControlPort` is configured (see "Reloading a single website" below),
@@ -145,6 +146,45 @@ Example `site.cfg` entry:
 ```
 
 This feature is implemented entirely in `app.js` and requires no per-site engine customization.
+
+# Google SSO — "parent" (broker) mode setup
+
+Lets many sites share ONE Google Cloud OAuth client/domain registration instead of each site
+needing its own domain added to it. Full design/rationale: `docs/google-sso-site-mode-plan.md`;
+spec: `PRD.md #REQ-GOOGLESSO-01`. Per-site modes are `native` (today's default — each site's own
+domain registered with Google), `parent` (this broker setup), or `disabled` (no Google login
+option at all) — set via that site's `site.jfx`/`site.cfg`:
+
+```
+,GoogleSSO: "parent"
+```
+
+**One-time setup in Google Cloud Console**, on the *existing* OAuth client already used for
+native-mode sites (APIs & Services → Credentials → that Web application client — do **not**
+create a new client/project, that defeats the point of this mode):
+
+1. Open the client, scroll to **Authorized URIs** and **Authorized redirect URIs**, ensure that the server URIs are listed (for example https://s6.wplot.net)
+2. For redirect URIs click **Add URI**, and add exactly:
+   `https://<your broker domain>/auth/google/callback` (e.g. `https://s6.wplot.net/auth/google/callback`).
+2. Click **Save**.
+3. Still on that same client's page, copy its **Client secret** (every Web-application client
+   has one — it just hasn't been needed before, since native mode's client-side button flow
+   never uses it).
+
+**Where the values go** — `secrets/server.cfg` (reuses the existing server-wide
+`GOOGLE_CLIENT_ID` above it; only these two are new):
+
+```
+,GoogleBroker: {
+    ClientSecret: "<the client secret you copied in step 3>"
+    ,RedirectDomain: "<your broker domain, no https:// prefix, e.g. s6.wplot.net>"
+}
+```
+
+`RedirectDomain` must exactly match the host in the redirect URI from step 1, or Google will
+reject the exchange. Before enabling `parent` mode for any real site, also see the deferred
+consent-screen TODO (app name, support email, privacy policy) in `docs/google-sso-site-mode-plan.md`
+— one shared OAuth client across unrelated-looking domains needs that configured carefully.
 
 # CONVERT WEBSITE TO iesCMS-Node
 

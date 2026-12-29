@@ -5,6 +5,7 @@ process.stderr.write(_startBanner);
 var http = require('http');
 //var axios = require('axios');
 const jwt = require('jsonwebtoken');
+const crypto = require('crypto'); // Google SSO broker mode - handoff token nonce, docs/google-sso-site-mode-plan.md
 const { parse, stringify } = require('querystring');// form submission 
 const { Console } = require('console');
 
@@ -646,6 +647,60 @@ http.createServer(async (req, res) => {
       cms.clientIp = forwardedHost
           ? (req.headers['x-forwarded-for'] || '').split(',')[0].trim()
           : req.socket.remoteAddress;
+
+      // ----------------------------------------------------------------------------------
+      // Google SSO "parent" (broker) mode - shared callback [PRD.md #REQ-GOOGLESSO-01-06/-07;
+      // full design/rationale/risk writeup: docs/google-sso-site-mode-plan.md].
+      // Intercepted here, BEFORE the per-site domain resolution/abort logic below, because the
+      // broker's own Host (GoogleBroker.RedirectDomain, secrets/server.cfg) is not necessarily
+      // any individual site's own registered domain at all - a request here would otherwise
+      // have its connection destroyed by the "unknown domain" abort a few lines down.
+      // ----------------------------------------------------------------------------------
+      {
+            const brokerDomain = ((cms.SERVER.i('GoogleBroker').getStr('RedirectDomain', '')) || '').toLowerCase().trim();
+            const reqHostOnly = (cms.urlHost || '').toLowerCase().split(':')[0];
+            if (brokerDomain && reqHostOnly === brokerDomain && cms.url.pathname.toLowerCase() === '/auth/google/callback') {
+                  const fail = () => { res.writeHead(400, { 'Content-Type': 'text/plain' }); res.end('Google sign-in failed.'); };
+                  try {
+                        const code = cms.url.searchParams.get('code');
+                        const stateToken = cms.url.searchParams.get('state');
+                        const stateErr = cms.url.searchParams.get('error'); // e.g. user denied consent on Google's own page
+
+                        if (stateErr || !code || !stateToken) { fail(); return; }
+
+                        const state = cms.VerifyBrokerToken(stateToken, 'google_broker_state');
+                        if (!state || !state.siteId || !state.nonce) { fail(); return; }
+
+                        // state names a real, currently-known site - the open-redirect guard.
+                        const { cfg: siteCfg, err: siteErr } = getSiteConfig(state.siteId);
+                        if (siteErr) { fail(); return; }
+
+                        const redirectUri = 'https://' + brokerDomain + '/auth/google/callback';
+                        const email = await cms.ExchangeGoogleBrokerCode(code, redirectUri);
+                        if (!email) { fail(); return; }
+
+                        // Short-lived, single-use handoff token - the only thing carried across
+                        // the next (structurally required) redirect back to the real site's own
+                        // domain, so that site's own response (not the broker's) can Set-Cookie
+                        // its JWT. See FinishGoogleBrokerLogin() in require/iesCommon.js.
+                        const handoff = cms.SignBrokerToken(
+                              { email, siteId: state.siteId, nonce: crypto.randomBytes(16).toString('hex') },
+                              'google_broker_handoff', 120 // 2 minutes
+                        );
+
+                        const primaryDomain = (siteCfg.i('Domains').i(0).toStr('') || '').trim();
+                        if (!primaryDomain) { fail(); return; }
+
+                        res.writeHead(302, { Location: 'https://' + primaryDomain + '/auth-google-finish?handoff=' + encodeURIComponent(handoff) });
+                        res.end();
+                  } catch (brokerErr) {
+                        console.log('[GoogleBroker] callback error: ' + brokerErr.message);
+                        try { fail(); } catch { }
+                  }
+                  return;
+            }
+      }
+
       cms.urlBasePath = '';
       cms.urlFileName = '';
       cms.fileFullPath = ''; // This should get set by the website engine
@@ -982,7 +1037,14 @@ http.createServer(async (req, res) => {
                                           body = rawText.slice(p2 + 3);
                                           cms.HEADER = fileHeader; // same role as pageHead for html pages [#REQ-TAG-02]
                                           if (fileHeader.getBool('ReplaceTags', false)) {
-                                                body = await cms.commonEngine.ReplaceTags(body, cms.HEADER, '', cms.thisEngine, cms);
+                                                // ReplaceTags() lives on cms itself (iesCommonLib), not on cms.commonEngine
+                                                // (the site-engine object, cmsCommon/require/website_engine.js's webEngine
+                                                // class, which has no such method) - this previously threw
+                                                // "cms.commonEngine.ReplaceTags is not a function" on every single call,
+                                                // meaning #REQ-TAG-02's whole JS/CSS tag-replacement opt-in never actually
+                                                // worked for anyone who tried it. Found + fixed while wiring up
+                                                // websites/barcrehab's nav JS, which needed [[pageid]] in a static .js file.
+                                                body = await cms.ReplaceTags(body, cms.HEADER, '', cms.thisEngine, cms);
                                           }
                                     }
                               }

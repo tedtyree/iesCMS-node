@@ -162,6 +162,38 @@ class webEngine {
 
         }
 
+        // ***** Google SSO "parent" (broker) mode - PRD.md #REQ-GOOGLESSO-01-06 (full design/
+        // rationale/risk writeup: docs/google-sso-site-mode-plan.md) *****
+        // Both run on THIS site's own domain (unlike the shared broker callback, which app.js
+        // intercepts earlier, before per-site routing, since its Host header may not be any
+        // individual site's registered domain at all).
+
+        else if (cms.pageId.toLowerCase() == 'auth-google-start') {
+            // Kick off the broker flow: redirect to Google with a signed state token identifying
+            // this site. Defense in depth - refuse if this site isn't actually in "parent" mode
+            // (e.g. someone bookmarked/guessed this URL on a native/disabled site).
+            const authorizeUrl = cms.BuildGoogleBrokerAuthorizeUrl();
+            cms.redirect = authorizeUrl || ('/' + cms.SITE.getStr('LOGIN_PAGE', 'login'));
+        }
+
+        else if (cms.pageId.toLowerCase() == 'auth-google-finish') {
+            // Last hop back from the broker: verify the handoff token and complete the login.
+            // Mirrors the exact same redirect-after-login cookie SessionLogin()/SessionLoginGoogle()
+            // already use, so "return to where you were" works identically for every login path.
+            const handoff = cms.urlParam('handoff', '').trim();
+            const success = handoff ? await cms.FinishGoogleBrokerLogin(handoff) : false;
+            if (success) {
+                const _ral = ((cms.cookies && cms.cookies.redirect_after_login) || '').trim();
+                const _safeRal = (_ral.startsWith('/') && !_ral.startsWith('//')) ? _ral : '';
+                cms.redirect = _safeRal || ('/' + cms.SITE.getStr('MEMBER_DEFAULT_PAGE', 'admin'));
+                if (!cms.newCookies) { cms.newCookies = {}; }
+                cms.newCookies.redirect_after_login = '';
+            } else {
+                cms.userSignedOut();
+                cms.redirect = '/' + cms.SITE.getStr('LOGIN_PAGE', 'login') + '?googleError=1';
+            }
+        }
+
         // ******************************* PROCESS FORMS...
 
         else if (cms.form.formid) { // Check for form_id (not login page)
@@ -415,7 +447,15 @@ class webEngine {
             //cms.minAdminLevel = cms.SITE.i("defaultMinAdminLevel").toNum(999);
             cms.setPermissionLevels();
             let minViewLevel = cms.HEADER.getNum("minViewLevel",cms.minViewLevel || 0);
-            if (cms.pageId.toLowerCase() != 'login') {
+            // The real login form (page id "login") is always exempt from a site-wide lock, so a
+            // locked-out user can still authenticate. The page LOGIN_PAGE points at is ALSO
+            // exempt — normally that's "login" itself (redundant with the check above), but a
+            // site can repoint LOGIN_PAGE at a separate splash/"down for maintenance" page while
+            // keeping the real login form at its own "login" page id (see ppyf's site.jfx for a
+            // working example); without this second check, that splash page would redirect to
+            // itself forever, since it isn't literally named "login".
+            let _loginPageId = cms.SITE.getStr('LOGIN_PAGE', 'login').toLowerCase();
+            if (cms.pageId.toLowerCase() != 'login' && cms.pageId.toLowerCase() != _loginPageId) {
                 if (cms.overrideMinViewLevel > minViewLevel) { minViewLevel = cms.overrideMinViewLevel; }
             }
             let minEditLevel = cms.HEADER.getNum("minEditLevel",cms.minEditLevel || 0);

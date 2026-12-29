@@ -341,6 +341,67 @@ Unknown `runcmd` commands fall back to `cms.RunCmd()` — a large switch/case in
 
 ---
 
+## Site Lock / "Down for Maintenance" Splash Page [#REQ-SPLASH-01]
+
+To take a site "down" for anonymous visitors while still letting a logged-in owner/admin browse
+it normally, combine two existing `site.cfg`/`site.jfx` settings — **no new platform feature, no
+per-page edits needed**, this is just how the two settings below already interact:
+
+```javascript
+,OverrideMinViewLevel: 1   // 0 = off (default). Raises the effective minViewLevel of every page
+                           // on the site. Set it to your lowest real logged-in userLevel (usually
+                           // 1) to block only anonymous visitors (userLevel 0) — any logged-in
+                           // user of any level still sees the site with zero further restriction.
+                           // (Set it higher, e.g. 3, for an "admin-only" lock instead.)
+,LOGIN_PAGE: "splash"      // Where a blocked visitor gets redirected. Defaults to "login". Point
+                           // it at a dedicated page (pages/splash.cfg) with your "down for
+                           // maintenance/renovation" message instead of the bare login form.
+```
+
+How the pieces fit together (`cmsCommon/require/website_engine.js`'s permission check, right
+after `cms.setPermissionLevels()`): a request's effective `minViewLevel` is raised to
+`overrideMinViewLevel` for every page **except two** — the page whose id is literally `"login"`
+(hardcoded, so the real login form always stays reachable no matter what, letting a locked-out
+owner still authenticate) **and** whichever page `LOGIN_PAGE` currently points to (so the
+splash/redirect target itself doesn't redirect to itself forever). Because of that second
+exemption, `LOGIN_PAGE` and the real login form can be two different pages: point `LOGIN_PAGE` at
+your splash page, and keep the actual login form at its own page id `"login"` (the normal
+`pages/login.cfg`, usually inherited from `cmsCommon`) — put a plain link to `/login` on the
+splash page for the owner to use. A blocked visitor is **redirected** (302) to whatever
+`LOGIN_PAGE` points at, with the original URL they asked for preserved in a `redirect_after_login`
+cookie — so logging in from the splash page's `/login` link sends them back to exactly the page
+they first requested, not to a fixed landing page.
+
+**Recipe:**
+1. Create `pages/splash.cfg` — and, if you want it on-brand rather than generic, a matching
+   minimal `templates/layout_<name>.cfg` that reuses the site's real header image/colors but
+   skips the real nav menu (a full nav would just lead right back to other locked pages) — with
+   your "down for maintenance" message and a link to `/login`. See `websites/ppyf/pages/splash.cfg`
+   + `websites/ppyf/templates/layout_splash.cfg` for a working example.
+2. Set `OverrideMinViewLevel` and `LOGIN_PAGE: "splash"` in that site's `site.cfg`/`site.jfx` as
+   shown above.
+3. Takes effect on the very next request, no restart needed — this is ordinary `cms.SITE` config,
+   covered by the mtime-check cache described below in "Site Config Loading."
+4. Reverse it later by setting `OverrideMinViewLevel: 0` (or removing the key) — no need to also
+   revert `LOGIN_PAGE` unless you want to, since it only matters while the override is active.
+
+**Before using this on a site that's never had real user logins before**, check whether the site
+even has a working login system. A site with no `databasename` in its `site.cfg`/`site.jfx` has
+no `cms.db` and therefore no `users` table — `SessionLogin()` (`require/iesCommon.js`) fails
+cleanly ("no DB configured for site") rather than crashing, but **no login will actually
+succeed**, which defeats the whole point of this feature (the owner gets locked out along with
+everyone else). Add a `databasename` and create at least one real user record first if the site
+doesn't already have one.
+
+This mechanism needed a one-line platform bug fixed first (fixed 2026-12-29, in
+`cmsCommon/require/website_engine.js` and the `websites_example/hostsite` copy kept in sync with
+it): the `"login"`-page exemption used to be hardcoded only to that literal page id, so repointing
+`LOGIN_PAGE` at a separate splash page caused that splash page to redirect to itself forever. Look
+for the `_loginPageId` check alongside the `overrideMinViewLevel` logic in that file — if it's
+missing, this recipe will infinite-redirect instead of working.
+
+---
+
 ## Database
 
 `databasename` in `site.cfg` is the **single source of truth** for whether a site uses a DB. Its presence triggers both:

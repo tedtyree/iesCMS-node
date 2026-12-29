@@ -15,6 +15,21 @@ const { formatWithOptions } = require("util");
 
 Date.prototype.addDays=function(d){return new Date(this.valueOf()+(24*60*60)*d);};
 
+// Google SSO "parent" (broker) mode [PRD.md #REQ-GOOGLESSO-01-08; full design/rationale/risk
+// writeup: docs/google-sso-site-mode-plan.md] — single-use tracking for handoff tokens.
+// Module-scope (not per-request, unlike everything on the cms instance)
+// so it survives across the many iesCommonLib instances created per-request within one Node
+// process. A plain in-memory Map is sufficient here (not a DB table) because this whole
+// platform already runs as a single Node process per #REQ-HOTRELOAD's own design assumption.
+const _usedGoogleBrokerNonces = new Map(); // nonce -> expiry (ms since epoch)
+function _consumeGoogleBrokerNonce(nonce, expiresAtMs) {
+    const now = Date.now();
+    for (const [n, exp] of _usedGoogleBrokerNonces) { if (exp < now) { _usedGoogleBrokerNonces.delete(n); } }
+    if (_usedGoogleBrokerNonces.has(nonce)) { return false; } // already consumed - reject replay
+    _usedGoogleBrokerNonces.set(nonce, expiresAtMs);
+    return true;
+}
+
 class iesCommonLib {
 
     mime = {
@@ -1378,6 +1393,14 @@ class iesCommonLib {
 				
             case "google_client_id":
                 content.append((cms.SITE && cms.SITE.getStr('GOOGLE_CLIENT_ID', '')) || cms.GOOGLE_CLIENT_ID || '');
+                break;
+
+            case "google_login_tab_button":
+                content.append(cms.BuildGoogleLoginTabButton());
+                break;
+
+            case "google_login_tab_pane":
+                content.append(cms.BuildGoogleLoginTabPane());
                 break;
 
             default:
@@ -3733,6 +3756,16 @@ class iesCommonLib {
         // If the token is invalid or the email is not found in the DB, cms.user.userid remains -1.
         async SessionLoginGoogle(credential) {
             try {
+                // Defense in depth: a site configured GoogleSSO:"disabled" must reject a Google
+                // credential even if one somehow reaches the server (the login page itself is
+                // the primary control — see BuildGoogleLoginTabButton/Pane() — this is the
+                // backend-side backstop). [PRD.md #REQ-GOOGLESSO-01-03]
+                const ssoMode = ((this.SITE && this.SITE.getStr('GoogleSSO', 'native')) || 'native').toLowerCase();
+                if (ssoMode === 'disabled') {
+                    console.log('[GoogleSSO] FAIL: GoogleSSO is disabled for this site');
+                    this.logMessage(1, '[GoogleSSO] Rejected - GoogleSSO disabled for site ' + this.siteId);
+                    return;
+                }
                 console.log('[GoogleSSO] Starting token verification, credentialLength=' + (credential||'').length);
                 // Verify the ID token via Google's tokeninfo endpoint (no extra npm deps needed)
                 const tokenData = await new Promise((resolve, reject) => {
@@ -3800,6 +3833,243 @@ class iesCommonLib {
                 this.logMessage(1, '[GoogleSSO] Error: ' + err.message);
             }
         } // End SessionLoginGoogle
+
+        // ----------------------------------------------------------------------------------
+        // Google SSO "parent" (broker) mode — PRD.md #REQ-GOOGLESSO-01 (full design/rationale/
+        // risk writeup: docs/google-sso-site-mode-plan.md)
+        //
+        // Lets many sites share ONE Google Cloud OAuth client/domain registration (the
+        // "broker") instead of each site needing its own domain registered with Google. Unlike
+        // SessionLoginGoogle() above (client-side Google Identity Services button, browser talks
+        // to Google directly), this is a server-driven OAuth 2.0 Authorization Code flow:
+        //   1. auth-google-start (this site's own domain) builds a signed "state" token and
+        //      redirects the browser to Google.
+        //   2. Google redirects to the broker's one shared callback (app.js intercepts this
+        //      BEFORE normal per-site domain resolution, since the broker's Host header may not
+        //      be any individual site's registered domain at all).
+        //   3. The callback exchanges the code for tokens, verifies state, mints a short-lived
+        //      single-use "handoff" token, and redirects back to THIS site's own domain.
+        //   4. auth-google-finish (this site's own domain again) verifies the handoff token and
+        //      completes the login — this last hop is required because a Set-Cookie from the
+        //      broker's Host can never be scoped to a different registrable domain.
+        // ----------------------------------------------------------------------------------
+
+        // SignBrokerToken() / VerifyBrokerToken() - small JWT helpers shared by the "state" and
+        // "handoff" tokens below. Reuses this.JWT_SECRET (already loaded by app.js for every
+        // request) rather than introducing a second signing secret.
+        SignBrokerToken(payload, purpose, expiresInSeconds) {
+            return jwt.sign(Object.assign({}, payload, { purpose }), this.JWT_SECRET, { expiresIn: expiresInSeconds });
+        }
+
+        VerifyBrokerToken(token, expectedPurpose) {
+            try {
+                const decoded = jwt.verify(token, this.JWT_SECRET);
+                if (decoded.purpose !== expectedPurpose) { return null; }
+                return decoded;
+            } catch (err) {
+                return null; // expired, tampered, or malformed - never throw into caller
+            }
+        }
+
+        // BuildGoogleBrokerAuthorizeUrl() - called from auth-google-start (this site's own
+        // domain). Builds the Google OAuth authorize URL with a signed "state" token identifying
+        // this site, so the shared broker callback (app.js) knows which site to hand the
+        // verified login back to. Returns null if this site isn't in "parent" mode or the
+        // broker isn't configured server-wide.
+        BuildGoogleBrokerAuthorizeUrl() {
+            const ssoMode = ((this.SITE && this.SITE.getStr('GoogleSSO', 'native')) || 'native').toLowerCase();
+            if (ssoMode !== 'parent') { return null; }
+
+            const broker = this.SERVER.i('GoogleBroker');
+            const redirectDomain = broker.getStr('RedirectDomain', '').trim();
+            if (!redirectDomain || !this.GOOGLE_CLIENT_ID) { return null; }
+
+            const nonce = crypto.randomBytes(16).toString('hex');
+            const state = this.SignBrokerToken({ siteId: this.siteId, nonce }, 'google_broker_state', 600); // 10 min
+
+            const redirectUri = 'https://' + redirectDomain + '/auth/google/callback';
+            const params = new URLSearchParams({
+                client_id: this.GOOGLE_CLIENT_ID,
+                redirect_uri: redirectUri,
+                response_type: 'code',
+                scope: 'openid email',
+                state: state,
+                prompt: 'select_account'
+            });
+            return 'https://accounts.google.com/o/oauth2/v2/auth?' + params.toString();
+        }
+
+        // ExchangeGoogleBrokerCode() - called only from the broker callback (app.js, on the
+        // broker's own domain, before any per-site routing). Exchanges the authorization code
+        // for tokens server-to-server, then verifies the returned ID token via the same
+        // tokeninfo endpoint SessionLoginGoogle() already uses. Returns the verified email, or
+        // null on any failure (never throws - every caller treats null as "reject the login").
+        async ExchangeGoogleBrokerCode(code, redirectUri) {
+            try {
+                const broker = this.SERVER.i('GoogleBroker');
+                const clientSecret = broker.getStr('ClientSecret', '').trim();
+                if (!clientSecret || !this.GOOGLE_CLIENT_ID) {
+                    this.logMessage(1, '[GoogleBroker] GoogleBroker.ClientSecret or GOOGLE_CLIENT_ID missing from server.cfg');
+                    return null;
+                }
+
+                const postBody = new URLSearchParams({
+                    code: code,
+                    client_id: this.GOOGLE_CLIENT_ID,
+                    client_secret: clientSecret,
+                    redirect_uri: redirectUri,
+                    grant_type: 'authorization_code'
+                }).toString();
+
+                const tokenResponse = await new Promise((resolve, reject) => {
+                    const req = https.request('https://oauth2.googleapis.com/token', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/x-www-form-urlencoded',
+                            'Content-Length': Buffer.byteLength(postBody)
+                        }
+                    }, (res) => {
+                        let body = '';
+                        res.on('data', chunk => { body += chunk; });
+                        res.on('end', () => {
+                            try { resolve(JSON.parse(body)); }
+                            catch (e) { reject(new Error('Invalid JSON from Google token endpoint')); }
+                        });
+                    });
+                    req.on('error', reject);
+                    req.write(postBody);
+                    req.end();
+                });
+
+                if (tokenResponse.error || !tokenResponse.id_token) {
+                    this.logMessage(1, '[GoogleBroker] Token exchange failed: ' + (tokenResponse.error || 'no id_token in response'));
+                    return null;
+                }
+
+                // Verify the exchanged ID token the same way SessionLoginGoogle() verifies the
+                // GIS-issued one - same endpoint, same audience check, same email extraction.
+                const tokenData = await new Promise((resolve, reject) => {
+                    const url = 'https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(tokenResponse.id_token);
+                    https.get(url, (res) => {
+                        let body = '';
+                        res.on('data', chunk => { body += chunk; });
+                        res.on('end', () => {
+                            try { resolve(JSON.parse(body)); }
+                            catch (e) { reject(new Error('Invalid JSON from tokeninfo')); }
+                        });
+                    }).on('error', reject);
+                });
+
+                if (tokenData.error || tokenData.aud !== this.GOOGLE_CLIENT_ID) {
+                    this.logMessage(1, '[GoogleBroker] ID token verification failed or audience mismatch');
+                    return null;
+                }
+
+                const email = (tokenData.email || '').toLowerCase().trim();
+                return email || null;
+            } catch (err) {
+                this.logMessage(1, '[GoogleBroker] ExchangeGoogleBrokerCode error: ' + err.message);
+                return null;
+            }
+        }
+
+        // FinishGoogleBrokerLogin() - called from auth-google-finish (this site's own domain).
+        // Verifies the handoff token (signature, expiry, single-use, and that it was minted for
+        // THIS siteId specifically - defense in depth on top of app.js's own check), looks up
+        // the verified email in this site's own users table, and signs the user in on success.
+        // Returns true on success; this.user stays signed out on any failure.
+        async FinishGoogleBrokerLogin(handoffToken) {
+            const decoded = this.VerifyBrokerToken(handoffToken, 'google_broker_handoff');
+            if (!decoded || !decoded.email || !decoded.siteId || !decoded.nonce) {
+                this.logMessage(1, '[GoogleBroker] Invalid or expired handoff token');
+                return false;
+            }
+            if (decoded.siteId !== this.siteId) {
+                this.logMessage(1, '[GoogleBroker] Handoff siteId mismatch: token=' + decoded.siteId + ' actual=' + this.siteId);
+                return false;
+            }
+            if (!_consumeGoogleBrokerNonce('handoff:' + decoded.nonce, Date.now() + 10 * 60 * 1000)) {
+                this.logMessage(1, '[GoogleBroker] Handoff token already used (replay rejected): nonce=' + decoded.nonce);
+                return false;
+            }
+
+            const email = decoded.email;
+            const emailParam = this.db.dbStr(email);
+            const sql = "SELECT * FROM users WHERE LOWER(userEmail)=" + emailParam + " AND Status='Active'";
+            const rs = await this.db.GetDataReader(sql);
+            const rows = rs ? rs.GetAllRecords() : null;
+            if (rows) {
+                for (const userRow of rows) {
+                    this.userSignedIn(userRow, this.siteId);
+                    this.logMessage(1, '[GoogleBroker] Login successful for ' + email);
+                    return true;
+                }
+            }
+            this.logMessage(1, '[GoogleBroker] Email not found in users: ' + email);
+            return false;
+        }
+
+        // BuildGoogleLoginTabButton() / BuildGoogleLoginTabPane() - render the Google option on
+        // the login page per this site's GoogleSSO mode. "disabled" returns '' from both (the
+        // option is omitted from the page entirely, not just hidden/non-functional) - see
+        // cmsCommon/pages/login.cfg's [[google_login_tab_button]]/[[google_login_tab_pane]] tags.
+        BuildGoogleLoginTabButton() {
+            const ssoMode = ((this.SITE && this.SITE.getStr('GoogleSSO', 'native')) || 'native').toLowerCase();
+            if (ssoMode === 'disabled') { return ''; }
+            return "<button class=\"ies-tab-btn\" onclick=\"iesLoginTab('google',this)\">Google</button>";
+        }
+
+        BuildGoogleLoginTabPane() {
+            const ssoMode = ((this.SITE && this.SITE.getStr('GoogleSSO', 'native')) || 'native').toLowerCase();
+            if (ssoMode === 'disabled') { return ''; }
+
+            // Both modes end with this tiny script: the password tab is the page's static
+            // default-active tab (correct on its own for "disabled"), so native/parent restore
+            // today's "Google tab active by default" behavior once their markup is present.
+            const activateScript =
+                "<script>document.getElementById('ies-pane-pwd').classList.remove('active');" +
+                "document.getElementById('ies-pane-google').classList.add('active');" +
+                "document.querySelectorAll('.ies-tab-btn').forEach(function(b){b.classList.remove('active');});" +
+                "document.querySelectorAll('.ies-tab-btn')[1].classList.add('active');</script>";
+
+            if (ssoMode === 'parent') {
+                return (
+                    "<div class=\"ies-tab-pane\" id=\"ies-pane-google\">" +
+                    "<div class=\"ies-google-center\">" +
+                    "<a id=\"googleBrokerLink\" class=\"btn-login\" href=\"auth-google-start\">Continue with Google</a>" +
+                    "<p style=\"font-size:13px;color:#8086a9;margin:0\">Sign in using your Google account.<br>Your email must be registered in this system.</p>" +
+                    "</div></div>" +
+                    "<script>(function(){var l=document.getElementById('googleBrokerLink');var dl=new URLSearchParams(window.location.search).get('deeplink');" +
+                    "if(dl){l.href='auth-google-start?deeplink='+encodeURIComponent(dl);}})();</script>" +
+                    activateScript
+                );
+            }
+
+            // native — exactly today's GIS button markup, just now server-generated instead of
+            // always-present static HTML.
+            return (
+                "<div class=\"ies-tab-pane\" id=\"ies-pane-google\">" +
+                "<div class=\"ies-google-center\">" +
+                "<div id=\"g_id_onload\" data-client_id=\"[[google_client_id]]\" data-callback=\"onGoogleCredential\" data-auto_prompt=\"false\"></div>" +
+                "<div class=\"g_id_signin\" data-type=\"standard\" data-size=\"large\" data-theme=\"outline\" data-text=\"sign_in_with\" data-shape=\"rectangular\" data-logo_alignment=\"left\"></div>" +
+                "<p style=\"font-size:13px;color:#8086a9;margin:0\">Sign in using your Google account.<br>Your email must be registered in this system.</p>" +
+                "</div>" +
+                "<form id=\"googleLoginForm\" action=\"login\" method=\"post\" style=\"display:none\">" +
+                "<input type=\"hidden\" name=\"google_credential\" id=\"googleCredentialField\" />" +
+                "<input type=\"hidden\" name=\"deeplink\" id=\"googleDeeplink\" value=\"\" />" +
+                "</form>" +
+                "<script>" +
+                "document.getElementById('googleDeeplink').value = new URLSearchParams(window.location.search).get('deeplink') || '';" +
+                "function onGoogleCredential(response) {" +
+                "document.getElementById('googleCredentialField').value = response.credential;" +
+                "document.getElementById('googleLoginForm').submit();" +
+                "}" +
+                "</script>" +
+                "<script src=\"https://accounts.google.com/gsi/client\" async defer></script>" +
+                "</div>" +
+                activateScript
+            );
+        }
 
         // isTruffle() - return bool
         isTruffle(fld1, fld2)

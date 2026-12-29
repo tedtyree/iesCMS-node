@@ -444,6 +444,69 @@ To support this without changing the JWT payload, secret, or expiry:
   - **Known future issue, not yet addressed**: `users.loginid`'s uniqueness index (`CREATE UNIQUE INDEX ... ON users (loginid)`, `cmsCommon/db/table-users.sql`) is still case-sensitive, and nothing enforces case-insensitive uniqueness when a user is created (the admin eclass's `UniqueCheck` config key isn't actually implemented anywhere in `saveRecord_admin.js`) — so `Bob` and `bob` can still both exist as separate accounts today, and a case-insensitive login would then match whichever row Postgres' unordered `SELECT` happens to return first. Revisit if this ever causes a real collision; the likely fix is a case-insensitive unique index (`CREATE UNIQUE INDEX ... ON users (LOWER(loginid))`) plus actually implementing `UniqueCheck` in the save handler.
 - **Known future issue, not yet addressed**: the generic admin-edit screens (`cmsCommon/pages/admin-edit.cfg`, `MinViewLevel:5`, shared by the "Pages"/"Users"/"Site Settings"/etc. nav links — see `#REQ-ADMINUI-01`) and every eclass behind it (`eclass-edit-wikipage.cfg`, `eclass-edit-members.cfg`, `eclass-edit-sitecfg.cfg`, `eclass-messagelog.cfg`, `eclass-edit-galleries.cfg`) consistently require `ViewSecLevel:5`/`EditSecLevel:5`/`AdminSecLevel:7` — a 0/1/5/7 scheme ported from the old .NET-era CMS. This conflicts with the `cmd/**/*.js` handler convention documented above ("0=public, 1=user, 3=admin"), where userLevel 3 is meant to mean "admin" — a level-3 user is "admin" by one convention and not by the other. Compounding it, `menu_admin.cfg` only gates the sidebar's visibility at `MinViewLevel:1`, so a level 1-4 user sees "Pages"/"Users"/"Reports"/"Site Settings" links that all bounce them to the login page instead of being hidden or actually working — confirmed 2026-12-22 with a real level-3 user ("stus"), worked around for now by raising that user to level 5 rather than changing any of these files. Revisit and pick one: lower the admin-edit screens' required level to 3 to match the cmd-handler convention, or gate `menu_admin.cfg`'s individual links to the level each actually requires so the mismatch stops being user-visible.
 
+## Google SSO Per-Site Mode: native / parent / disabled [#REQ-GOOGLESSO-01]
+
+Full design/rationale/risk writeup: `docs/google-sso-site-mode-plan.md`. Summary here is the
+authoritative current-state spec.
+
+- A site's `site.jfx`/`site.cfg` can set `GoogleSSO` to `"native"` (default if absent — today's
+  behavior, unchanged), `"parent"`, or `"disabled"` [#REQ-GOOGLESSO-01-01]
+- **`native`**: exactly today's client-side Google Identity Services button flow
+  (`SessionLoginGoogle()`, `require/iesCommon.js`) — this site's own domain must be registered as
+  an Authorized JavaScript origin on a Google Cloud OAuth client (the server-wide default, or this
+  site's own `GOOGLE_CLIENT_ID` override) [#REQ-GOOGLESSO-01-02]
+- **`disabled`**: the login page (`cmsCommon/pages/login.cfg`) omits the Google tab
+  button/pane entirely — `[[google_login_tab_button]]`/`[[google_login_tab_pane]]` tags render
+  empty strings, built by `BuildGoogleLoginTabButton()`/`BuildGoogleLoginTabPane()` in
+  `require/iesCommon.js`. `SessionLoginGoogle()` also refuses a Google credential for a disabled
+  site as a backend-side backstop, even though the UI is the primary control
+  [#REQ-GOOGLESSO-01-03]
+- **`parent`**: a server-driven OAuth 2.0 Authorization Code flow that lets many sites share ONE
+  Google Cloud OAuth client/domain registration (the "broker") instead of each site needing its
+  own domain added to it [#REQ-GOOGLESSO-01-04]
+  - `secrets/server.cfg`'s `GoogleBroker: { ClientSecret, RedirectDomain }` — reuses the existing
+    server-wide `GOOGLE_CLIENT_ID` as the client id (no second Google Cloud client); only the
+    secret and the broker's redirect domain are new. `RedirectDomain` must exactly match the one
+    redirect URI (`https://<RedirectDomain>/auth/google/callback`) added to that existing client's
+    Authorized redirect URIs list in Google Cloud Console (manual, one-time, outside this
+    codebase) [#REQ-GOOGLESSO-01-05]
+  - Flow: `cmsCommon/pages/auth-google-start.cfg` (this site's own domain) builds a signed `state`
+    token (`BuildGoogleBrokerAuthorizeUrl()`) and redirects to Google → Google redirects to the
+    broker's shared callback, intercepted in `app.js` BEFORE normal per-site domain
+    resolution/abort (since the broker's Host header is not necessarily any individual site's
+    registered domain) → the callback exchanges the code for tokens server-to-server
+    (`ExchangeGoogleBrokerCode()`), validates `state.siteId` against the server's real,
+    currently-known site list (`getSiteConfig()` — the open-redirect guard), mints a short-lived
+    single-use "handoff" token, and redirects to that site's own primary domain →
+    `cmsCommon/pages/auth-google-finish.cfg` (back on the real site) verifies the handoff
+    (`FinishGoogleBrokerLogin()`) and completes the login, same `redirect_after_login` cookie
+    convention as every other login path [#REQ-GOOGLESSO-01-06]
+  - The last redirect hop (broker → real site) is structurally required, not a design choice: a
+    `Set-Cookie` from a response whose Host is the broker domain can never be scoped to a
+    different registrable domain, even though every site and the broker route share one Node
+    process [#REQ-GOOGLESSO-01-07]
+  - `state`/handoff tokens are signed with `cms.JWT_SECRET` (`SignBrokerToken()`/
+    `VerifyBrokerToken()`), carry a `purpose` claim so one can never be replayed as the other, and
+    the handoff token is tracked for single-use via an in-memory nonce set
+    (`_consumeGoogleBrokerNonce()`, module-scope in `require/iesCommon.js` — sufficient because
+    this whole platform already runs as one Node process, same assumption `#REQ-HOTRELOAD-01`
+    makes) [#REQ-GOOGLESSO-01-08]
+  - **Known risk, not yet mitigated**: one shared OAuth client used across many unrelated-looking
+    business domains is a pattern Google's abuse/Trust & Safety systems do watch for (resembles a
+    phishing-kit pattern superficially). The broker's OAuth consent screen needs a clear, honest
+    app name, real support email, and a published, accurate privacy policy disclosing the shared
+    broker relationship before `parent` mode is enabled for any real (non-test) site — drafting
+    this language with the user is an explicitly deferred TODO (see
+    `docs/google-sso-site-mode-plan.md`), not yet done [#REQ-GOOGLESSO-01-09]
+  - **Known UX tradeoff, not a bug**: every `parent`-mode site's users see the SAME app identity
+    on Google's consent screen, not that site's own branding — a real cost of this mode a
+    white-labeled client site should weigh before opting in [#REQ-GOOGLESSO-01-10]
+- Mobile/native-app Google Sign-In (`#REQ-MOBILE-AUTH-01`) is a different OAuth client type
+  (Android package name + signing key, not web origin) and is entirely unaffected by any of this
+  [#REQ-GOOGLESSO-01-11]
+- Pilot site for `parent` mode: palmaire (not yet enabled — awaiting the Google Console
+  redirect-URI/secret setup and the consent-screen copy TODO above) [#REQ-GOOGLESSO-01-12]
+
 ## OTP Phone Verification (Telnyx) [#REQ-OTP-01]
 
 Platform-level phone number verification via SMS or WhatsApp OTP codes, built on Telnyx's Verify
