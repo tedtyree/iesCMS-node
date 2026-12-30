@@ -1731,6 +1731,7 @@ class iesCommonLib {
             // CHECK SECURITY LEVEL
             let Permit = this.EditFormSecurityLevel();  // Default=No Access
             // let bViewOnly = (Permit <= 1) ? true : false;
+            if (!this.db) { ret.ReturnJson.error = "ERROR: No database configured for this site (databasename missing from site.cfg/site.jfx). [err1735]"; return; }
             await this.db.Open();
             if (Permit <= 0)
             {
@@ -2034,6 +2035,7 @@ class iesCommonLib {
             // CHECK SECURITY LEVEL
             let Permit = this.EditFormSecurityLevel();  // Default=No Access
             // let bViewOnly = (Permit <= 1) ? true : false;
+            if (!this.db) { ret.ReturnJson.error = "ERROR: No database configured for this site (databasename missing from site.cfg/site.jfx). [err4378]"; return; }
             await this.db.Open();
             if (Permit <= 0)
             {
