@@ -441,6 +441,16 @@ site — not site-specific, despite being first exercised by
   `DataTransfer` + `DragEvent('drop', {dataTransfer})` in-page and dispatched it on
   `filebrowser.browser` (the exact element Jodit binds drag-and-drop to), confirmed the upload
   landed on disk inside that subfolder, not the root.
+- **Bug fix: "Files & Images" sidebar link only worked from the dashboard** [#REQ-RICHTEXT-01-12].
+  `[[menu:admin]]`'s sidebar (and its "Files & Images" link) actually renders via
+  `[[subpage:admin-shell]]`, included by **four** templates total — `layout_admin.cfg`,
+  `layout_admin_dashboard.cfg`, `layout_admin_vue.cfg`, and `layout_admin_utility.cfg` (used by
+  `admin-edit.cfg`, i.e. the "Pages" and "Users" screens reachable from that same sidebar).
+  #REQ-RICHTEXT-01-08 only added the `admin-filebrowser-launch.js` script tag to the first three —
+  missed that `layout_admin_utility.cfg` renders the identical sidebar too, so the link appeared
+  there (same shared markup) but called a function that was never loaded, silently doing nothing.
+  Fixed by adding the same script tag there. `.cfg` templates are mtime-cache-checked per request
+  (see root CLAUDE.md's "Site Config Loading"), so this took effect with no server restart.
 
 ## DB Row → FlexJson Conversion: Date/Timestamp Columns [#REQ-DBJSON-01]
 
