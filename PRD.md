@@ -965,6 +965,41 @@ behavior change for every other site):
   for both link styles, plus confirmed a genuinely nonexistent page still 404s (the fallback
   doesn't swallow real 404s).
 
+## CmdDispatch: a Handler Can Return a Non-JSON Response [#REQ-API-13]
+
+`/runcmd`/`/pubcmd` cmd handlers were, in practice, unable to return anything but a JSON response
+— even though `app.js` already has a fully working `resultType == 'file'` branch (raw
+`createReadStream(...).pipe(res)`, used for ordinary static files), a handler setting
+`cms.resultType = 'file'` (+ `fileFullPath`/`mimeType`) had it silently overwritten back to
+`'json'` immediately afterward. Root cause, in `require/iesCommon.js`:
+`CmdDispatch()` always does `ret.ReturnJson = this.ReturnJson` after any handler runs (success or
+not), and `ReplaceTags()` (the generic `[[tag]]` engine every tag goes through, not something
+`cmd`-specific) has its own unconditional step: `if (ret.ReturnJson) { cms.ReturnJson = ...;
+cms.resultType = 'json'; }`. Since `this.ReturnJson` starts as `{}` (truthy in JS even when
+empty) and most handlers never need to touch it when they're taking over the response
+themselves, that check fired every time, regardless of what the handler had just set
+`resultType` to.
+
+Found and fixed while building `websites/upvnews/cmd/backup/download_pub.js` (streams a DB backup
+zip back as a raw file, see that site's own `CLAUDE.md` for the full feature) — the first cmd
+handler on any site to ever try returning something other than JSON through this path. **Fix**,
+narrowly scoped inside `CmdDispatch()` itself (not the generic `ReplaceTags()` logic every other
+tag relies on): only propagate `ReturnJson` (and let `ReplaceTags()`'s own json-forcing check
+fire) when the handler left `resultType` as the `'json'` `CmdDispatch()` itself set by default:
+
+```js
+await entry.handler(this);
+if (this.resultType === 'json') { ret.ReturnJson = this.ReturnJson; }
+```
+
+Every pre-existing handler, on every site, leaves `resultType` as `'json'` — this changes nothing
+for any of them; confirmed by re-testing `websites/upvnews/cmd/articles/upload_pub.js` (a normal
+JSON-returning handler) after the fix, still returns identical JSON as before. Confirmed the fix
+itself works end-to-end: `backup/download`'s response came back byte-identical to the real file
+on disk, with the correct `Content-Type: application/zip`, after the fix — and reproduced the
+original bug first (`{}`/`application/json`) to be sure the diagnosis was right before changing
+anything.
+
 ## Ideas
 
 - Make FlexJson object iterable + easy way to convert to a traditional JSON object
