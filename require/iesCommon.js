@@ -1548,7 +1548,19 @@ class iesCommonLib {
         // Call handler — dispatch-layer safety net catches any unhandled throw [#REQ-API-10-04]
         try {
             await entry.handler(this);
-            ret.ReturnJson = this.ReturnJson; // propagate to tag system
+            // Only propagate ReturnJson (and let ReplaceTags()'s own "if ret.ReturnJson is
+            // truthy, force resultType='json'" step fire) when the handler left resultType as
+            // the 'json' this function set by default above. A handler that deliberately changed
+            // resultType itself (e.g. to 'file', to stream a raw file response instead of JSON —
+            // see websites/upvnews/cmd/backup/download_pub.js) gets that respected instead:
+            // without this check, `ret.ReturnJson = this.ReturnJson` below is always truthy (even
+            // as the default empty `{}`), so ReplaceTags() unconditionally stomped resultType
+            // back to 'json' right after the handler had just set it to something else — meaning
+            // no cmd handler, on any site, could ever actually return a non-JSON response through
+            // this path before this fix, even though app.js's own resultType=='file' branch was
+            // fully able to handle one. Every pre-existing handler leaves resultType as 'json', so
+            // this changes nothing for any of them.
+            if (this.resultType === 'json') { ret.ReturnJson = this.ReturnJson; }
         } catch (e) {
             this.resultType = 'json';
             setError(e.message || 'Handler error', 'ERR-HANDLER-001');
