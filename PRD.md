@@ -424,6 +424,23 @@ site — not site-specific, despite being first exercised by
     rejected, name collisions rejected (both file-vs-file and folder rename), type mismatches
     (fileRemove on a folder, etc.) rejected, path-traversal attempts in a name rejected,
     nonexistent-target renames/removes rejected — all with the real file/folder left untouched.
+- **Bug fix: drag-and-drop upload into a subfolder landed in the source's root instead**
+  [#REQ-RICHTEXT-01-11]. Reported live after deploying the rename/remove work. Root cause:
+  `uploadImage_admin.js` read the multipart body's `source` field but never read its `path`
+  field — always saved to `content/<images|files>/` directly, regardless of which subfolder was
+  open. Jodit's Uploader always sends `path` too (confirmed in the vendored `sendFiles()`:
+  `FormData.append(pathVariableName, t.path)` right alongside `source`), and the FileBrowser's
+  own drag-and-drop uploader instance (a separate Uploader from the toolbar Image/File buttons'
+  own one — see `initUploader()`) keeps its `.path`/`.source` in sync with whatever folder/source
+  is currently open via a `state.on(["change.currentPath","change.currentSource"], ...)`
+  listener — so the correct subfolder was always being sent, the backend just ignored it. Fixed
+  by reading `path` the same way `browseImages_admin.js`'s actions already do (cleaned into safe
+  segments via a duplicated `cleanPathSegments()`, traversal structurally impossible) and saving
+  under that subfolder of the resolved source. Confirmed end-to-end with a real drag-and-drop —
+  not a shortcut: navigated into a real subfolder via the tree, constructed an actual `File` +
+  `DataTransfer` + `DragEvent('drop', {dataTransfer})` in-page and dispatched it on
+  `filebrowser.browser` (the exact element Jodit binds drag-and-drop to), confirmed the upload
+  landed on disk inside that subfolder, not the root.
 
 ## DB Row → FlexJson Conversion: Date/Timestamp Columns [#REQ-DBJSON-01]
 

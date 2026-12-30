@@ -18,6 +18,18 @@
 // field to the literal string "default" when nothing set it) falls into the images branch, so
 // behavior for every pre-existing call site is unchanged.
 //
+// *** Uploads into a subfolder (drag-and-drop onto the FileBrowser dialog) ***
+// Jodit's Uploader always sends a "path" field too (`pathVariableName`, confirmed in the vendored
+// source's sendFiles(): `FormData.append(pathVariableName, t.path)` right alongside "source") —
+// and the FileBrowser keeps its OWN internal uploader instance's `.path`/`.source` in sync with
+// whatever folder/source is currently open (`initUploader()`'s `state.on(["change.currentPath",
+// "change.currentSource"], ...)`). A bug fix, not a new feature: this handler used to read
+// "source" but silently ignore "path" entirely, so a drag-and-drop upload while browsing
+// content/images/Photos/ (or any subfolder) always landed in content/images/ instead — reported
+// live by the person using it, confirmed by tracing the Uploader's own FormData construction.
+// Now reads "path" the same way browseImages_admin.js's actions do (cleaned into safe segments,
+// traversal structurally impossible) and saves under that subfolder of the resolved source.
+//
 // The upload is streamed into a scratch folder first (<site>/.tmp-uploads/ — a dot-folder, so
 // it's already unreachable over HTTP under the static-file allow-list's Rule 1, see root
 // CLAUDE.md) and only moved into its real final folder once the parsed "source" field tells us
@@ -78,6 +90,18 @@ function sanitizeBaseName(originalName) {
     base = base.replace(/[\\/]/g, ' ').replace(/[^A-Za-z0-9 ._-]/g, '').trim();
     if (!base) { base = 'image'; }
     return { base: base.slice(0, 120), ext };
+}
+
+// Same traversal-safe path cleaning as browseImages_admin.js's cleanPathSegments() — duplicated
+// rather than shared, matching this file's existing precedent (FILE_EXT_RE above is likewise
+// its own copy of that file's allowlist) — turns whatever "path" Jodit's Uploader sends
+// (untrusted client input) into a clean list of real segments: no "..", no ".", no empty
+// segments from doubled/leading/trailing slashes.
+function cleanPathSegments(raw) {
+    return String(raw || '')
+        .split('/')
+        .map(s => s.trim())
+        .filter(s => s.length > 0 && s !== '.' && s !== '..');
 }
 
 // Appends "-2", "-3", ... if the name is already taken, so a second upload of "photo.jpg"
@@ -164,7 +188,8 @@ module.exports = {
         }
 
         const destSubdir = isFiles ? 'files' : 'images';
-        const destDir = path.join(baseFolder, 'content', destSubdir);
+        const segments = cleanPathSegments(fields.path && fields.path[0]);
+        const destDir = path.join(baseFolder, 'content', destSubdir, ...segments);
         if (!fs.existsSync(destDir)) { fs.mkdirSync(destDir, { recursive: true }); }
 
         const finalName = uniqueFilename(destDir, base, ext);
@@ -176,13 +201,14 @@ module.exports = {
             return fail('Failed to save file [err-upl-006]');
         }
 
+        const urlPrefix = '/content/' + destSubdir + '/' + (segments.length ? segments.map(encodeURIComponent).join('/') + '/' : '');
         cms.ReturnJson = {
             success: true,
             time: String(Date.now()),
             data: {
                 files: [finalName],
-                baseurl: '/content/' + destSubdir + '/',
-                path: '',
+                baseurl: urlPrefix,
+                path: segments.join('/'),
                 isImages: [!isFiles],
             },
         };
