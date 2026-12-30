@@ -1,17 +1,37 @@
 // cmsCommon/cmd/admin/uploadImage_admin.js
 // API Endpoint: POST /runcmd?cmd=admin/uploadImage  (multipart/form-data, file field name "file")
 //
-// Backend for the Jodit WYSIWYG editor's image-upload dialog — wired up in admin-editlist.js's
-// "richtext" field type (used by eclass EditFields, e.g. websites/upvnews's
-// config/eclass-editclass-classifieds.cfg aText field). Saves the uploaded file into the
-// current site's content/images/ folder (already on the static-file allow-list — see root
-// CLAUDE.md's "Static File Allow-List") and returns the JSON shape Jodit's Uploader module
-// expects, so it can insert the image at the cursor immediately:
-//   { success, time, data: { files: [savedName], baseurl: "/content/images/", isImages: [true] } }
+// Backend for the Jodit WYSIWYG editor's Image AND File upload dialogs — wired up in
+// admin-editlist.js's "richtext" field type. One endpoint serves both toolbar buttons; which
+// pipeline a given upload goes through is decided by the "source" field in the multipart body
+// ("images" or "files"), NOT by the URL (Jodit's Image and File controls share a single global
+// `uploader.url`/`filebrowser.ajax.url` per editor instance — confirmed by driving a real headless
+// Chrome against the actual vendored jodit.min.js and inspecting the real network requests; there
+// is no per-button URL in Jodit's own config surface). admin-editlist.js sets "source" before each
+// control's dialog opens by wrapping the public `Jodit.defaultOptions.controls.image/file.popup`
+// functions (same "extend, don't replace" technique already used there for the table float
+// controls) to call `editor.uploader.setSource('images'|'files')` first.
+//
+//   source === "files"  -> saved into <site>/content/files/,  broad (non-image) document types
+//   anything else       -> saved into <site>/content/images/, image types only (original behavior)
+// A caller that never sends "source" at all (none do today, but Jodit's Uploader defaults the
+// field to the literal string "default" when nothing set it) falls into the images branch, so
+// behavior for every pre-existing call site is unchanged.
+//
+// The upload is streamed into a scratch folder first (<site>/.tmp-uploads/ — a dot-folder, so
+// it's already unreachable over HTTP under the static-file allow-list's Rule 1, see root
+// CLAUDE.md) and only moved into its real final folder once the parsed "source" field tells us
+// which allowlist/validation to apply and where it belongs. This sidesteps having to guess, while
+// formidable is still mid-parse, which folder/limits apply to a file whose own "source" field may
+// not have finished parsing yet.
+//
+// Returns the JSON shape Jodit's Uploader module expects, so it can insert the file/image at the
+// cursor immediately:
+//   { success, time, data: { files: [savedName], baseurl: "/content/<images|files>/", isImages: [bool] } }
 //
 // This is its own immediate upload, separate from the surrounding edit form's Save button — see
 // this site's own CLAUDE.md / the conversation that built this for why that split is necessary
-// (the final image URL has to exist before it can be embedded in the richtext field's HTML).
+// (the final URL has to exist before it can be embedded in the richtext field's HTML).
 //
 // Relies on app.js skipping its generic POST-body buffering for multipart/form-data requests
 // (see app.js's "#REQ-UPLOAD-01" comment) — without that, cms.req's stream would already be
@@ -22,9 +42,32 @@ const fs = require('fs');
 const path = require('path');
 const sharp = require('sharp');
 
-const MAX_FILE_BYTES = 8 * 1024 * 1024; // 8MB
-const ALLOWED_EXT = ['.jpg', '.jpeg', '.png', '.gif', '.webp'];
-const ALLOWED_MIME = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
+// Outer, absolute safety net checked by formidable itself while still streaming (applies to
+// either branch, before we know which one). The real per-branch limits (image vs. document) are
+// enforced afterward, once "source" is known, against the already-saved temp file's actual size.
+const MAX_FILE_BYTES_HARD_CAP = 20 * 1024 * 1024; // 20MB
+
+const IMAGE_MAX_BYTES = 8 * 1024 * 1024; // 8MB
+const IMAGE_ALLOWED_EXT = ['.jpg', '.jpeg', '.png', '.gif', '.webp'];
+const IMAGE_ALLOWED_MIME = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
+
+// Deliberately a plain document allowlist, not "anything goes" — no .html/.svg (can carry script),
+// no executables/scripts of any kind. Extend this list if a real, legitimate need comes up.
+const FILE_MAX_BYTES = 20 * 1024 * 1024; // 20MB
+const FILE_ALLOWED_EXT = ['.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.txt', '.rtf', '.csv', '.zip'];
+const FILE_ALLOWED_MIME = [
+    'application/pdf',
+    'application/msword',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/vnd.ms-excel',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'application/vnd.ms-powerpoint',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    'text/plain',
+    'application/rtf', 'text/rtf',
+    'text/csv',
+    'application/zip', 'application/x-zip-compressed',
+];
 
 // Keeps uploaded filenames human-readable (unlike a random hash) and filesystem-safe — strips
 // any path separators/traversal and anything outside a conservative charset, regardless of OS
@@ -53,7 +96,8 @@ module.exports = {
     id: 'admin/uploadImage',
     auth: 'admin',
     params: [
-        { name: 'file', description: 'The image file, as multipart/form-data' },
+        { name: 'file', description: 'The image/file, as multipart/form-data' },
+        { name: 'source', description: '"images" or "files" — picks the destination folder + allowlist. Defaults to images.' },
     ],
     handler: async (cms) => {
         const fail = (msg) => {
@@ -63,20 +107,19 @@ module.exports = {
         const baseFolder = cms.getParamStr('baseFolder', '');
         if (!baseFolder) { return fail('Site baseFolder not configured [err-upl-001]'); }
 
-        const imagesDir = path.join(baseFolder, 'content', 'images');
-        if (!fs.existsSync(imagesDir)) { fs.mkdirSync(imagesDir, { recursive: true }); }
+        const tmpDir = path.join(baseFolder, '.tmp-uploads');
+        if (!fs.existsSync(tmpDir)) { fs.mkdirSync(tmpDir, { recursive: true }); }
 
         const form = new Formidable({
-            uploadDir: imagesDir,
+            uploadDir: tmpDir,
             keepExtensions: true,
             maxFiles: 1,
-            maxFileSize: MAX_FILE_BYTES,
-            filter: ({ mimetype }) => !mimetype || ALLOWED_MIME.includes(mimetype),
+            maxFileSize: MAX_FILE_BYTES_HARD_CAP,
         });
 
-        let files;
+        let fields, files;
         try {
-            [, files] = await form.parse(cms.req);
+            [fields, files] = await form.parse(cms.req);
         } catch (err) {
             return fail('Upload failed: ' + err.message + ' [err-upl-002]');
         }
@@ -86,24 +129,47 @@ module.exports = {
 
         const cleanup = () => { try { fs.unlinkSync(uploaded.filepath); } catch (e) { /* already gone */ } };
 
-        const { base, ext } = sanitizeBaseName(uploaded.originalFilename || 'image');
-        if (!ALLOWED_EXT.includes(ext)) {
+        const source = (fields.source && fields.source[0] || '').toLowerCase();
+        const isFiles = source === 'files';
+
+        const maxBytes = isFiles ? FILE_MAX_BYTES : IMAGE_MAX_BYTES;
+        if (uploaded.size > maxBytes) {
+            cleanup();
+            return fail('File too large (max ' + Math.floor(maxBytes / (1024 * 1024)) + 'MB) [err-upl-007]');
+        }
+
+        const { base, ext } = sanitizeBaseName(uploaded.originalFilename || (isFiles ? 'file' : 'image'));
+        const allowedExt = isFiles ? FILE_ALLOWED_EXT : IMAGE_ALLOWED_EXT;
+        const allowedMime = isFiles ? FILE_ALLOWED_MIME : IMAGE_ALLOWED_MIME;
+        if (!allowedExt.includes(ext)) {
             cleanup();
             return fail('Unsupported file type "' + ext + '" [err-upl-004]');
         }
-
-        // Content-sniff: confirm it's really a decodable image, not just a renamed file — the
-        // extension/mimetype checks above only look at client-supplied metadata.
-        try {
-            await sharp(uploaded.filepath).metadata();
-        } catch (err) {
+        if (uploaded.mimetype && !allowedMime.includes(uploaded.mimetype)) {
             cleanup();
-            return fail('File is not a valid image [err-upl-005]');
+            return fail('Unsupported file type "' + uploaded.mimetype + '" [err-upl-008]');
         }
 
-        const finalName = uniqueFilename(imagesDir, base, ext);
+        // Content-sniff images: confirm it's really a decodable image, not just a renamed file —
+        // the extension/mimetype checks above only look at client-supplied metadata. There's no
+        // equivalent deep-content check for the document types in the "files" branch; the
+        // extension+mimetype allowlist above is the only gate for those.
+        if (!isFiles) {
+            try {
+                await sharp(uploaded.filepath).metadata();
+            } catch (err) {
+                cleanup();
+                return fail('File is not a valid image [err-upl-005]');
+            }
+        }
+
+        const destSubdir = isFiles ? 'files' : 'images';
+        const destDir = path.join(baseFolder, 'content', destSubdir);
+        if (!fs.existsSync(destDir)) { fs.mkdirSync(destDir, { recursive: true }); }
+
+        const finalName = uniqueFilename(destDir, base, ext);
         try {
-            fs.renameSync(uploaded.filepath, path.join(imagesDir, finalName));
+            fs.renameSync(uploaded.filepath, path.join(destDir, finalName));
         } catch (err) {
             cleanup();
             cms.logError('[admin/uploadImage] rename failed: ' + err.message);
@@ -115,9 +181,9 @@ module.exports = {
             time: String(Date.now()),
             data: {
                 files: [finalName],
-                baseurl: '/content/images/',
+                baseurl: '/content/' + destSubdir + '/',
                 path: '',
-                isImages: [true],
+                isImages: [!isFiles],
             },
         };
     },

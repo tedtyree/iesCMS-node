@@ -78,6 +78,79 @@ function ensureJoditTableFloatControls() {
 	);
 }
 
+// ensureJoditFileSourceControls: makes Jodit's Image and File toolbar buttons land in separate
+// backend folders (content/images/ vs content/files/) instead of sharing one. Jodit gives the
+// Image and File controls exactly one global `uploader.url`/`filebrowser.ajax.url` per editor
+// instance — there's no per-button backend URL in its own config surface (confirmed by driving a
+// real headless Chrome against the actual vendored jodit.min.js and inspecting the real network
+// requests: with no further setup, both buttons send the exact same, indistinguishable request).
+// What genuinely differs per button, confirmed the same way, is `state.onlyImages` on the
+// FileBrowser — Jodit itself sets that correctly (true for Image, false for File) before either
+// button's dialog opens, but never acts on it beyond filtering the already-fetched file list
+// client-side.
+//
+// Two separate, independent hooks are needed — one per dialog tab — because they're two separate
+// code paths inside Jodit with no shared signal between them:
+//
+//   1. Upload tab: wrap the public `Jodit.defaultOptions.controls.image/file.popup` functions
+//      (same "extend, don't replace" technique as ensureJoditTableFloatControls() above — the
+//      wrapped function is called with the exact same arguments and its return value passed
+//      through unchanged) to call `editor.uploader.setSource('images'|'files')` right before
+//      delegating to Jodit's own, untouched control function. `editor.uploader` (`Jodit.
+//      prototype.uploader`, a real cached getter) is the SAME Uploader instance both controls'
+//      Upload tab ends up using, so setting `.source` here is what makes the resulting upload
+//      POST's "source" field — read by uploadImage_admin.js — come out "images" or "files".
+//   2. Browse tab: listen for `beforeOpen` on `editor.filebrowser` (`Jodit.prototype.filebrowser`,
+//      also a real cached getter, with its own event emitter and reactive `state`) and set
+//      `state.currentSource` from `state.onlyImages` right before the dialog's own AJAX "files"/
+//      "folders" request goes out — which is what browseImages_admin.js reads as `source`.
+//
+// Both were verified end-to-end against the real network requests (not just read from the
+// vendored source) before being wired in here.
+function ensureJoditFileSourceControls() {
+	if (typeof Jodit === 'undefined' || !Jodit.defaultOptions || !Jodit.defaultOptions.controls) { return; }
+	var controls = Jodit.defaultOptions.controls;
+	if (!controls.image || !controls.file || controls.image.popup.__fileSourceWrapped) { return; } // already wrapped
+
+	var origImagePopup = controls.image.popup;
+	controls.image.popup = function (editor) {
+		try { editor.uploader.setSource('images'); ensureJoditFileBrowserSourceHook(editor); } catch (err) { console.log(err); }
+		return origImagePopup.apply(this, arguments);
+	};
+	controls.image.popup.__fileSourceWrapped = true;
+
+	var origFilePopup = controls.file.popup;
+	controls.file.popup = function (editor) {
+		try { editor.uploader.setSource('files'); ensureJoditFileBrowserSourceHook(editor); } catch (err) { console.log(err); }
+		return origFilePopup.apply(this, arguments);
+	};
+	controls.file.popup.__fileSourceWrapped = true;
+}
+
+// Attaches the Browse-tab half of the fix above to one specific Jodit instance (the FileBrowser,
+// unlike the Image/File controls, is per-instance, not shared editor-wide — each richtext field's
+// own Jodit instance needs its own listener). Deliberately called from inside the two wrapped
+// popup functions above — the first time the admin actually clicks that field's Image or File
+// button — rather than eagerly right after Jodit.make(): merely touching the `editor.filebrowser`
+// getter (even just to attach a listener, without ever calling `.open()`) was confirmed, against
+// a real browser session, to fire a real, immediate AJAX "files" listing request of its own — a
+// genuine Jodit-internal side effect of constructing the FileBrowser plugin, nothing to do with
+// this listener. Touching it unconditionally after every Jodit.make() would mean one wasted
+// network round-trip per richtext field on every single form load, even for a field whose
+// Image/File buttons are never touched. Deferring to first click bounds that cost to fields the
+// admin actually uses, and the `__fileBrowserSourceHookAttached` guard keeps a second/third click
+// on the same field from registering the listener more than once.
+function ensureJoditFileBrowserSourceHook(jodit) {
+	if (jodit.__fileBrowserSourceHookAttached) { return; }
+	jodit.__fileBrowserSourceHookAttached = true;
+	try {
+		var browser = jodit.filebrowser;
+		browser.e.on('beforeOpen', function () {
+			browser.state.currentSource = browser.state.onlyImages ? 'images' : 'files';
+		});
+	} catch (err) { console.log(err); }
+}
+
 $.extend({
   getUrlVars: function(){
     var vars = [], hash;
@@ -332,6 +405,7 @@ function SetItem(sData,sItem) {
 	     if (this.id.substring(0,3)=='rt_') {
 		  		try {
 					ensureJoditTableFloatControls();
+					ensureJoditFileSourceControls();
 					var jodit = Jodit.make('#' + this.id, {
 						uploader: {
 							url: '/runcmd?cmd=admin/uploadImage',

@@ -261,12 +261,97 @@ site — not site-specific, despite being first exercised by
   behavior for any other request [#REQ-UPLOAD-01-02]. This is shared, per-request logic in `app.js`
   itself — the single most central file in the platform — so any future multipart-consuming
   handler, on any site, benefits from this same fix with no further changes needed.
-- **Not yet implemented** [#REQ-RICHTEXT-01-06]: "browse already-uploaded images" — Jodit's
-  `FileBrowser` module, the free-tier equivalent of the old CKFinder "Browse Server" button. Today
-  an admin can only upload a *new* image per insertion, not pick an existing file already in
-  `content/images/`. Deferred as a fast-follow: `FileBrowser`'s expected backend response contract
-  is thinly documented (unlike `Uploader`'s, which is confirmed via Jodit's own type definitions),
-  so it needs more trial-and-error to wire up correctly than the upload path did.
+- **Implemented** [#REQ-RICHTEXT-01-06]: "browse already-uploaded images" — Jodit's `FileBrowser`
+  module, the free-tier equivalent of the old CKFinder "Browse Server" button, backed by
+  `cmsCommon/cmd/admin/browseImages_admin.js` (`admin/browseImages`). `FileBrowser`'s expected
+  backend response contract is NOT reliably documented anywhere (confirmed against Jodit's own
+  docs site, which contradicts itself on action names/response shapes across pages/versions) — it
+  was reverse-engineered directly from the vendored `jodit.min.js` build itself; see that file's
+  own header comment for the exact response-shape gotchas (`sources` must be an array, `.files`
+  entries are objects not parallel arrays, three different inconsistent readers of
+  `source.path`/`baseurl`, etc.).
+- **Image vs. File — separate backend folders** [#REQ-RICHTEXT-01-07]: Jodit's Image and File
+  toolbar controls share exactly one global `uploader.url`/`filebrowser.ajax.url` per editor
+  instance — there's no per-button backend URL anywhere in Jodit's own config surface (confirmed
+  by driving a real headless Chrome against the actual vendored `jodit.min.js` and inspecting the
+  real network requests: with no further setup, both buttons send an identical, indistinguishable
+  request). Originally this meant the File button's Browse tab could only ever show
+  `content/images/`, filtered to image extensions, and its Upload tab rejected any non-image file
+  outright — the File button was effectively unusable for its own purpose.
+  - **Fix**: Jodit does send one field that genuinely differs per button once nudged —
+    `state.onlyImages` on the FileBrowser, which Jodit itself sets correctly (true for Image,
+    false for File) before either dialog opens, but which it only ever uses to filter the
+    already-fetched file list client-side, never to pick a folder or route an upload.
+    `admin-editlist.js`'s `ensureJoditFileSourceControls()` wraps the public
+    `Jodit.defaultOptions.controls.image/file.popup` functions (same "extend, don't replace"
+    technique as `ensureJoditTableFloatControls()`, calling the original function unchanged) to
+    set `editor.uploader.setSource('images'|'files')` before delegating — this is what
+    `uploadImage_admin.js` reads as the multipart `source` field. `ensureJoditFileBrowserSourceHook()`
+    listens for `beforeOpen` on `editor.filebrowser` (also a real, public, cached getter) and sets
+    `state.currentSource` from `state.onlyImages` right before the Browse dialog's own AJAX
+    request goes out — this is what `browseImages_admin.js` reads as `source`. Both were verified
+    end-to-end against real captured network requests (a throwaway headless-Chrome harness against
+    the real vendored `jodit.min.js`), not just read from the vendored source.
+  - `source === "files"` routes to `<site>/content/files/`, with its own allowlist (pdf, doc(x),
+    xls(x), ppt(x), txt, rtf, csv, zip — deliberately no `.html`/`.svg`/executables) and its own
+    20MB cap; anything else (including no `source` at all, for backward compatibility with any
+    future caller that doesn't set it) keeps the original `content/images/` behavior unchanged
+    (image extensions only, 8MB cap, `sharp`-decoded to confirm it's a real image). The upload is
+    streamed into a scratch `.tmp-uploads/` folder first (a dot-folder, already unreachable over
+    HTTP under the static-file allow-list) and only moved into its real folder once the parsed
+    `source` field says which allowlist/destination applies — avoids any assumption about whether
+    the "source" field or the file part arrives first in the multipart body.
+  - **Known residual side effect**: merely accessing `editor.filebrowser` (even just to attach the
+    `beforeOpen` listener, before ever calling `.open()`) was confirmed to fire one real,
+    read-only AJAX "files" listing request as a side effect of Jodit constructing its FileBrowser
+    plugin — nothing to do with this fix, an internal Jodit behavior. `ensureJoditFileBrowserSourceHook()`
+    is therefore deliberately NOT called right after `Jodit.make()`, but lazily from inside the
+    wrapped popup functions, guarded by `__fileBrowserSourceHookAttached` — this bounds the cost to
+    one harmless extra listing call per richtext field actually clicked into (not per form load),
+    rather than one per field on every single form load regardless of use.
+- **Standalone "Files & Images" launcher** [#REQ-RICHTEXT-01-08]: the admin dashboard tile
+  (`cmsCommon/pages/admin.cfg`) and the sidebar nav item that appears on nearly every admin page
+  (`cmsCommon/templates/menu_admin.cfg`, via `[[menu:admin]]`) both called `FileBrowse('~none','')`
+  — a function defined in `admin-editlist.js` (loaded only on record-edit pages, so most admin
+  pages got `FileBrowse is not defined`) whose body instantiates `new CKFinder()`, a commercial
+  library never vendored here. 100% dead on every admin page, not a regression from this work.
+  - **Fix**: new `cmsCommon/src/admin-filebrowser-launch.js`, loaded on every admin template
+    (`layout_admin.cfg`, `layout_admin_dashboard.cfg` — which previously loaded neither Jodit nor
+    admin-editlist.js at all — and `layout_admin_vue.cfg`). Builds one hidden Jodit instance
+    (`Jodit.make()` on a `display:none` host, never shown) purely to reach its `.filebrowser`/
+    `.uploader`, and exposes `BrowseMedia()`, which both call sites now use instead of the dead
+    `FileBrowse()`. Confirmed live (headless Chrome against the real vendored `jodit.min.js`) that
+    a hidden host still produces a fully working dialog — no toolbar/editable area ever needs to
+    render.
+  - **Both sources in one dialog, via Jodit's own native tree sidebar** — not two separate links.
+    Confirmed live that the sidebar/tree panel (`showFoldersPanel:true` by default) renders every
+    entry in `browseImages_admin.js`'s `folders` action response as its own independently
+    navigable group, and that this is the *same* `folders` action already used for ordinary
+    subfolder clicks (there's no separate "tree" action string, despite the internal dataProvider
+    method being named `tree()`). So `folders` was changed to always return **both** "images" and
+    "files" as entries — the one matching the request gets its real current path; the other
+    always gets its own root — confirmed live that switching between them via the sidebar
+    (clicking a subfolder under either group) correctly updates `state.currentSource` and
+    re-fetches the right folder. The `files` action (main grid) is unchanged — still strictly
+    scoped to one source per call, so the grid never mixes images and documents.
+  - The tree only renders actual subfolders as clickable nodes (the "images"/"files" group labels
+    themselves aren't clickable in this build), so there's no one-click "jump to this source's
+    bare root" once browsing the other one. `BrowseMedia()` mitigates this by always opening
+    pre-set to "images" — admins can still reach "files"'s subfolders via the tree from there.
+  - **Found along the way, not a regression**: Jodit's `permissions` check is sent as a plain GET
+    request, not POST like every other action — harmless for the real platform (`CmdDispatch()` in
+    `require/iesCommon.js` already falls back to the URL querystring for `cmd`, and
+    `browseImages_admin.js` already reads `action` via `cms.body.action || cms.urlParam('action','')`),
+    but broke every early throwaway test mock until this was accounted for.
+  - **Known, deliberately-unfixed cosmetic bug, found while testing subfolder navigation live for
+    the first time ever** (the file's own header comment already warned this was unverified):
+    `fileURL` — a *different* getter than the one already fixed for thumbnails — double-counts the
+    subfolder path in each grid item's `href`/`data-url` (e.g. `.../Contracts/Contracts/x.pdf`
+    one level deep). Has an identical fix available (`fileIsAbsolute`/`file`, mirroring
+    `thumbIsAbsolute`/`thumb`), not applied: `.file` is also read as a bare filename by other
+    vendored code paths, and there wasn't time to confirm overloading it with a full URL is safe
+    everywhere. Low impact: the reachable select flow (double-click) already builds its own URL as
+    `baseurl + filename` directly, bypassing this getter entirely — only the markup is wrong.
 
 ## DB Row → FlexJson Conversion: Date/Timestamp Columns [#REQ-DBJSON-01]
 
