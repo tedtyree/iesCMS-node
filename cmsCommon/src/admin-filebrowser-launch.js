@@ -32,10 +32,26 @@
 //
 // *** Reaching a source's bare root ***
 // The tree only renders actual subfolders as clickable nodes — the "images"/"files" group labels
-// themselves aren't clickable in this Jodit build. So there's no one-click "jump to this source's
-// root" once inside the other one. Mitigated by picking a sensible starting source (images, since
-// that's almost always the larger/more-used of the two) when the dialog first opens — from there,
-// admins can still drill into "files"'s subfolders via the tree, same mechanism either way.
+// themselves aren't clickable in this Jodit build, and on a real site content/images/ and
+// content/files/ are usually flat (no subfolders at all), so there may be NOTHING to click under
+// either group — confirmed by the person this was built for, hitting exactly that after deploying
+// it: "the two options show up... but they are not clickable. I am stuck in just one folder."
+//
+// Investigated whether Jodit has its own mechanism for this: the tree's "openFolder.filebrowser"
+// event handler special-cases a folder literally named "." to mean "this source's root" — but it
+// hardcodes the result to `DEFAULT_SOURCE_NAME` (Jodit's own internal default source name, not
+// necessarily "images" or "files") regardless of which group's "." was clicked, so it can't
+// switch to a SPECIFIC source reliably and was a dead end.
+//
+// Fixed by making the "images"/"files" group labels clickable ourselves, bypassing Jodit's tree
+// click-handling entirely: `jodit.filebrowser.tree.container` is a stable DOM node (built once at
+// FileBrowser construction, confirmed in the vendored source — only its children get replaced on
+// every re-render, so one delegated listener survives across source/folder switches). A click
+// there, that lands on a `.jodit-file-browser-tree__source-title` label, reads that label's own
+// text ("images"/"files") and writes directly to `jodit.filebrowser.state.currentPath`/
+// `.currentSource` — the exact same reactive `state` object admin-editlist.js's `beforeOpen` hook
+// already writes to for the richtext Image/File buttons, confirmed live there to correctly
+// trigger a real re-fetch. Confirmed live here too before shipping this fix.
 
 var adminFilebrowserLaunchInstance = null;
 
@@ -61,6 +77,34 @@ function getAdminFilebrowserLauncher() {
 	return adminFilebrowserLaunchInstance;
 }
 
+// Makes the sidebar's "images"/"files" group-label text clickable, switching the dialog straight
+// to that source's root — see "Reaching a source's bare root" above for why this exists and how.
+// Idempotent per Jodit instance (checked via a flag on the tree container itself) since
+// BrowseMedia() calls this every time it opens, but getAdminFilebrowserLauncher() only builds
+// one Jodit instance total, reused across every open.
+function ensureAdminFilebrowserSourceLabelsClickable(jodit) {
+	var treeContainer = jodit.filebrowser.tree.container;
+	if (treeContainer.__sourceLabelClickAttached) { return; }
+	treeContainer.__sourceLabelClickAttached = true;
+	treeContainer.addEventListener('click', function (ev) {
+		var titleEl = ev.target.closest && ev.target.closest('.jodit-file-browser-tree__source-title');
+		if (!titleEl) { return; }
+		jodit.filebrowser.state.currentPath = '';
+		jodit.filebrowser.state.currentSource = titleEl.textContent.trim();
+	});
+
+	// Plain text with no visual cue is exactly how this bug got missed — add one, once, globally
+	// (the label elements themselves get recreated on every tree re-render, so a per-element
+	// style wouldn't survive; a global stylesheet rule does).
+	if (!document.getElementById('admin-filebrowser-source-title-style')) {
+		var style = document.createElement('style');
+		style.id = 'admin-filebrowser-source-title-style';
+		style.textContent = '.jodit-file-browser-tree__source-title { cursor: pointer; } ' +
+			'.jodit-file-browser-tree__source-title:hover { text-decoration: underline; }';
+		document.head.appendChild(style);
+	}
+}
+
 // BrowseMedia(): opens the standalone Files & Images manager. No target field, so the selection
 // callback is a no-op — picking a file just lets the admin see/copy its URL via Jodit's own
 // preview, nothing needs inserting anywhere.
@@ -69,6 +113,7 @@ function BrowseMedia() {
 		var jodit = getAdminFilebrowserLauncher();
 		jodit.filebrowser.state.currentSource = 'images'; // see "Reaching a source's bare root" above
 		jodit.filebrowser.open(function () { }, false);
+		ensureAdminFilebrowserSourceLabelsClickable(jodit);
 	} catch (err) {
 		console.log(err);
 		alert('Could not open the file browser: ' + (err && err.message ? err.message : err));

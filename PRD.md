@@ -334,10 +334,28 @@ site — not site-specific, despite being first exercised by
     (clicking a subfolder under either group) correctly updates `state.currentSource` and
     re-fetches the right folder. The `files` action (main grid) is unchanged — still strictly
     scoped to one source per call, so the grid never mixes images and documents.
-  - The tree only renders actual subfolders as clickable nodes (the "images"/"files" group labels
-    themselves aren't clickable in this build), so there's no one-click "jump to this source's
-    bare root" once browsing the other one. `BrowseMedia()` mitigates this by always opening
-    pre-set to "images" — admins can still reach "files"'s subfolders via the tree from there.
+  - **Correction, found after deploying this to a real site**: the tree only renders actual
+    subfolders as clickable nodes — the "images"/"files" group labels themselves aren't clickable
+    in this build. The first version of this feature only mitigated that by opening pre-set to
+    "images" and assuming admins could still reach "files" by clicking one of its subfolders — but
+    a real site's `content/images/`/`content/files/` are normally flat, with no subfolders at
+    all, so there was often nothing under either group to click at all: "the two options show
+    up... but they are not clickable. I am stuck in just one folder" (the person this was built
+    for, after deploying it). Investigated whether Jodit has its own answer: the tree's
+    `openFolder.filebrowser` handler special-cases a folder literally named `"."` to mean "this
+    source's root," but hardcodes the result to Jodit's own internal default source name
+    regardless of which group's `"."` was clicked — can't target a *specific* source reliably,
+    dead end. **Fixed** in `admin-filebrowser-launch.js` by making the group labels clickable
+    ourselves, bypassing Jodit's tree click-handling entirely: one delegated click listener on
+    `jodit.filebrowser.tree.container` (a stable node — confirmed in the vendored source that only
+    its children get replaced on re-render, so the listener survives every source/folder switch)
+    reads the clicked label's own text and writes directly to `jodit.filebrowser.state.currentPath`/
+    `.currentSource` — the same reactive `state` object the richtext Image/File buttons' own
+    `beforeOpen` hook already writes to. Confirmed live, with zero subfolders in either source
+    (matching the real failure), that clicking "files" then "images" correctly round-trips. A
+    one-time injected stylesheet rule (`cursor:pointer` + hover underline) makes the labels look
+    clickable too — plain unstyled text being indistinguishable from a static label is likely why
+    this didn't get caught before shipping the first version.
   - **Found along the way, not a regression**: Jodit's `permissions` check is sent as a plain GET
     request, not POST like every other action — harmless for the real platform (`CmdDispatch()` in
     `require/iesCommon.js` already falls back to the URL querystring for `cmd`, and
@@ -352,6 +370,60 @@ site — not site-specific, despite being first exercised by
     vendored code paths, and there wasn't time to confirm overloading it with a full URL is safe
     everywhere. Low impact: the reachable select flow (double-click) already builds its own URL as
     `baseurl + filename` directly, bypassing this getter entirely — only the markup is wrong.
+- **Folder creation** [#REQ-RICHTEXT-01-09]: `allowFolderCreate` was deliberately `false` (the
+  "Add folder" button's visibility is gated client-side by `canI("FolderCreate")`, which only
+  creates the button at all when the permission is true — confirmed in the vendored source, not
+  a timing/race issue as first suspected), since only `files`/`folders`/`permissions` had real
+  implementations. Requested by the site owner after deploying #REQ-RICHTEXT-01-08 and finding no
+  way to create a subfolder. **Implemented**: `allowFolderCreate: true`, plus a new `folderCreate`
+  action in `browseImages_admin.js`. Its wire shape is nowhere near what the dataProvider method
+  names suggest (the method is `createFolder()`, internally calling `this.get("create")`) —
+  confirmed live, by calling `dataProvider.createFolder(name, path, source)` against a logging
+  mock, that the real POST body is `action=folderCreate&source=...&path=...&name=...`; same
+  lesson as the `folders`/`folder` action-name mismatch in #REQ-RICHTEXT-01-08, logged in that
+  file's own header comment for the next person who assumes an internal name is the wire name.
+  New folder names get real validation (`isValidFolderName()`): letters/digits/space/`._-` only,
+  no path separators of either kind (blocks traversal outright, not just via `".."`), `120` char
+  cap, rejects `.`/`..`/empty — same conservative-allowlist philosophy as the upload path's own
+  filename sanitization. Rejects if a file or folder of that name already exists there, rather
+  than silently overwriting. Confirmed end-to-end against the real handler, including through
+  Jodit's own actual "Add folder" → "Create directory" prompt dialog (not just a direct
+  `dataProvider` call): folder created on disk at the correct path, tree auto-refreshed to show
+  it immediately. Rename/remove were left unimplemented/`false` at the time, flagged as a
+  materially bigger surface than create — see #REQ-RICHTEXT-01-10 below, where they were built.
+  `move` is still deliberately deferred.
+- **Rename and remove** [#REQ-RICHTEXT-01-10]: requested as a follow-up ("they seem important"),
+  with `move` explicitly flagged for later rather than attempted now — a materially bigger
+  surface (two sources/locations involved per call, not one). `allowFileRemove`/
+  `allowFolderRemove`/`allowFileRename`/`allowFolderRename` flipped to `true`; four new actions in
+  `browseImages_admin.js`: `fileRemove`, `folderRemove`, `fileRename`, `folderRename`.
+  - Confirmed live (calling each `dataProvider` method directly against a logging mock, same
+    methodology as `folderCreate`) that these four, unlike `folderCreate`, use their own method
+    names literally as the wire action: `action=fileRemove`/`folderRemove` with `path`/`name`/
+    `source`; `action=fileRename`/`folderRename` with those plus `newname`.
+  - **Found along the way**: Jodit's own UI never checks `success`/calls `isSuccess()` for any of
+    these four — `deleteFile()`/`__remove()`/`__rename()` in the vendored source resolve with
+    `getMessage(response)` unconditionally and always reload the listing after, regardless of
+    what we return. So a rejection's message text still shows, but as a "success" toast (green,
+    not red) — a confirmed Jodit-side cosmetic limitation, not fixable from this file. What still
+    matters and is still guaranteed: the file/folder itself is genuinely untouched on rejection.
+  - **Rename can't change a file's extension** (new name must end in the same extension,
+    case-insensitively) — otherwise a `.jpg` quietly becomes a `.exe` sitting in a
+    statically-served folder. Both file and folder new-names get the same charset validation as
+    `folderCreate` (`isValidEntryName()`, generalized from that action's own validator), and
+    can't collide with an existing entry.
+  - **`folderRemove` refuses a non-empty folder** rather than recursively deleting its contents —
+    Jodit's own "Are you sure?" confirm gives no indication of what's inside; one click destroying
+    an entire nested tree behind that little warning was judged too easy to trigger by accident.
+    An admin empties it first (one `fileRemove`/`folderRemove` per item), then this succeeds.
+  - Confirmed end-to-end through Jodit's own real UI, not just direct `dataProvider` calls: the
+    tree item's own pencil ("Rename") button → Jodit's real prompt dialog → typed new name → OK →
+    folder renamed on disk, tree refreshed; then the same item's trash ("Remove") button →
+    Jodit's real "Delete"/"Are you sure?" confirm → "Yes" → folder deleted on disk, tree
+    refreshed. Also directly verified: non-empty-folder removal rejected, extension-change
+    rejected, name collisions rejected (both file-vs-file and folder rename), type mismatches
+    (fileRemove on a folder, etc.) rejected, path-traversal attempts in a name rejected,
+    nonexistent-target renames/removes rejected — all with the real file/folder left untouched.
 
 ## DB Row → FlexJson Conversion: Date/Timestamp Columns [#REQ-DBJSON-01]
 

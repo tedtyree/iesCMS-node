@@ -86,12 +86,42 @@
 //     below) already builds its inserted URL as `baseurl + filename` directly, never through this
 //     getter, so nothing an admin can currently do is affected — only the `href`/`data-url`
 //     markup on a subfolder item itself is cosmetically wrong.
-//   - Only the `files`/`folders`/`permissions` actions are implemented. Every other connector
-//     action Jodit's FileBrowser can send (fileUpload, fileRemove, fileRename, folderCreate,
-//     fileMove, ...) gets a clean `success:false` instead of being silently misimplemented;
-//     the `permissions` response below tells a well-behaved FileBrowser UI not to even offer
-//     those buttons, so reaching the fallback below in practice means the client hasn't fetched
-//     permissions yet.
+//   - `files`/`folders`/`permissions`/`folderCreate`/`fileRemove`/`folderRemove`/`fileRename`/
+//     `folderRename` are implemented. `fileMove`/`folderMove` ("move" — dragging a file/folder to
+//     a different location) are deliberately NOT — flagged for a future pass, not forgotten; it's
+//     a materially bigger surface (two sources involved per call, not one) and wasn't asked for
+//     yet. Every other connector action (fileUpload, ...) gets a clean `success:false` instead of
+//     being silently misimplemented; the `permissions` response below tells a well-behaved
+//     FileBrowser UI not to even offer those buttons, so reaching the fallback below in practice
+//     means the client hasn't fetched permissions yet.
+//   - `folderCreate`'s own wire shape (action name AND fields) is nowhere near what the
+//     dataProvider method names suggest: the method is `createFolder()`, which internally calls
+//     `this.get("create")` — neither name is what actually goes over the wire. Confirmed live
+//     (calling `dataProvider.createFolder('TestFolder', '', 'images')` against a logging mock)
+//     that the real POST body is `action=folderCreate&source=...&path=...&name=...`. Same lesson
+//     as the `folders`/`folder` mismatch above: never assume an internal method/action name
+//     matches the wire protocol here — check a real request. The other four DO use their own
+//     method names literally this time (`action=fileRemove`/`folderRemove` with `path`/`name`/
+//     `source`; `action=fileRename`/`folderRename` with those plus `newname`) — also confirmed
+//     live, not assumed, precisely because `folderCreate` had just proven the naming unreliable.
+//   - **Rename/remove responses are never checked for success by Jodit's own UI** — confirmed
+//     live: `deleteFile()`/`__remove()`/`__rename()` in the vendored source resolve with
+//     `getMessage(response)` (whatever we put in `data.messages`) unconditionally, never
+//     inspecting `success` or throwing on `false`, then always reload the listing regardless. So
+//     a rejection's message text DOES show, but as a "success" toast (green, not red) — a real,
+//     confirmed Jodit-side cosmetic limitation, not fixable from this file. What still matters,
+//     and what every rejection below guarantees: the file/folder itself is genuinely untouched,
+//     and the reloaded listing will correctly keep showing it if the operation didn't happen.
+//   - **Rename restrictions, by design**: a file's extension can't change (the new name must end
+//     in the exact same extension, case-insensitively) — otherwise a `.jpg` quietly becomes a
+//     `.exe` sitting in a statically-served folder with nothing to stop it. A folder/file name
+//     has the same charset restriction as `folderCreate`/upload filenames (see
+//     `isValidEntryName()`) and can't collide with an existing entry.
+//   - **`folderRemove` refuses a non-empty folder** rather than recursively deleting its contents
+//     — Jodit's own UI only asks "Are you sure?" once, with no indication of what's inside; one
+//     click destroying an entire nested tree with that little warning was judged too easy to
+//     trigger by accident. An admin has to empty a folder first (which, backed by `fileRemove`
+//     one file at a time, is itself one click each).
 //
 // None of this subfolder-navigation behavior has been exercised against a live browser session —
 // it's reconstructed from the vendored source, not observed. If folder clicks misbehave (wrong
@@ -121,6 +151,23 @@ function cleanPathSegments(raw) {
         .split('/')
         .map(s => s.trim())
         .filter(s => s.length > 0 && s !== '.' && s !== '..');
+}
+
+// A new folder's name, or a file/folder's new name on rename — typed by an admin into Jodit's
+// own prompt dialog, untrusted input that becomes a real directory/file name on disk. Same
+// conservative charset as uploadImage_admin.js's filename sanitization (letters/digits/space/
+// ._-), but rejecting rather than stripping: a name the admin can't recognize afterward is worse
+// than just asking them to fix it. No path separators of either kind (blocks traversal outright,
+// not just via "..", since a bare "/"/"\\" would otherwise let a single call reach into an
+// arbitrary subdirectory). Shared by folderCreate/fileRename/folderRename — a file name and a
+// folder name have identical character rules here, only the extension check on rename (see
+// fileRename below) differs between the two.
+function isValidEntryName(name) {
+    return typeof name === 'string'
+        && name.length > 0 && name.length <= 120
+        && name !== '.' && name !== '..'
+        && !/[\\/]/.test(name)
+        && /^[A-Za-z0-9 ._-]+$/.test(name);
 }
 
 // Lists the immediate subfolder names of <baseFolder>/content/<sourceName>/<...segments>, in the
@@ -170,13 +217,13 @@ module.exports = {
                         allowFolders: true,
                         allowFileUpload: false,
                         allowFileUploadRemote: false,
-                        allowFileMove: false,
-                        allowFileRemove: false,
-                        allowFileRename: false,
-                        allowFolderCreate: false,
-                        allowFolderMove: false,
-                        allowFolderRemove: false,
-                        allowFolderRename: false,
+                        allowFileMove: false, // deliberately deferred — see header comment
+                        allowFileRemove: true,
+                        allowFileRename: true,
+                        allowFolderCreate: true,
+                        allowFolderMove: false, // deliberately deferred — see header comment
+                        allowFolderRemove: true,
+                        allowFolderRename: true,
                         allowImageResize: false,
                         allowImageCrop: false,
                     },
@@ -259,6 +306,177 @@ module.exports = {
             );
 
             cms.ReturnJson = { success: true, time: now, data: { sources } };
+            return;
+        }
+
+        if (action === 'folderCreate') {
+            // Wire action name confirmed live against the real vendored jodit.min.js — the
+            // dataProvider method is named createFolder()/calls this.get("create") internally,
+            // but what it actually sends is action=folderCreate with name/path/source fields.
+            // isSuccess() (default: response.success) is all the client checks; no specific
+            // response data shape is required beyond that.
+            if (!baseFolder) {
+                cms.ReturnJson = { success: false, time: now, data: { messages: ['Site baseFolder not configured [err-brw-001]'] } };
+                return;
+            }
+
+            const folderName = String(cms.body.name || '');
+            if (!isValidEntryName(folderName)) {
+                cms.ReturnJson = { success: false, time: now, data: { messages: ['Invalid folder name — use only letters, numbers, spaces, "." "_" "-".'] } };
+                return;
+            }
+
+            const rawSource = String(cms.body.source || '').toLowerCase();
+            const sourceName = rawSource === 'files' ? 'files' : 'images';
+            const segments = cleanPathSegments(cms.body.path);
+            const parentDir = path.join(baseFolder, 'content', sourceName, ...segments);
+            const newDir = path.join(parentDir, folderName);
+
+            if (fs.existsSync(newDir)) {
+                cms.ReturnJson = { success: false, time: now, data: { messages: ['A file or folder named "' + folderName + '" already exists there.'] } };
+                return;
+            }
+
+            try {
+                fs.mkdirSync(newDir, { recursive: true });
+            } catch (err) {
+                cms.logError('[admin/browseImages folderCreate] mkdir failed: ' + err.message);
+                cms.ReturnJson = { success: false, time: now, data: { messages: ['Failed to create folder.'] } };
+                return;
+            }
+
+            cms.ReturnJson = { success: true, time: now, data: {} };
+            return;
+        }
+
+        if (action === 'fileRemove' || action === 'folderRemove') {
+            // Both confirmed live to use their own method names literally as the wire action —
+            // see header comment. Jodit never checks `success` for either (same comment), but
+            // the file/folder itself staying untouched on rejection is still what actually
+            // matters, independent of how the toast gets styled.
+            if (!baseFolder) {
+                cms.ReturnJson = { success: false, time: now, data: { messages: ['Site baseFolder not configured [err-brw-001]'] } };
+                return;
+            }
+
+            const rawSource = String(cms.body.source || '').toLowerCase();
+            const sourceName = rawSource === 'files' ? 'files' : 'images';
+            const segments = cleanPathSegments(cms.body.path);
+            const entryName = String(cms.body.name || '');
+
+            if (!isValidEntryName(entryName)) {
+                cms.ReturnJson = { success: false, time: now, data: { messages: ['Invalid name.'] } };
+                return;
+            }
+
+            const targetPath = path.join(baseFolder, 'content', sourceName, ...segments, entryName);
+
+            let stat;
+            try {
+                stat = fs.statSync(targetPath);
+            } catch (err) {
+                cms.ReturnJson = { success: false, time: now, data: { messages: ['"' + entryName + '" no longer exists.'] } };
+                return;
+            }
+
+            if (action === 'fileRemove') {
+                if (!stat.isFile()) {
+                    cms.ReturnJson = { success: false, time: now, data: { messages: ['"' + entryName + '" is not a file.'] } };
+                    return;
+                }
+                try {
+                    fs.unlinkSync(targetPath);
+                } catch (err) {
+                    cms.logError('[admin/browseImages fileRemove] unlink failed: ' + err.message);
+                    cms.ReturnJson = { success: false, time: now, data: { messages: ['Failed to delete "' + entryName + '".'] } };
+                    return;
+                }
+            } else {
+                if (!stat.isDirectory()) {
+                    cms.ReturnJson = { success: false, time: now, data: { messages: ['"' + entryName + '" is not a folder.'] } };
+                    return;
+                }
+                // Refuses a non-empty folder rather than recursively deleting its contents — see
+                // header comment for why. An admin empties it first (fileRemove/folderRemove on
+                // each item inside), then this succeeds.
+                let children = [];
+                try { children = fs.readdirSync(targetPath); } catch (err) { /* treat as empty below */ }
+                if (children.length > 0) {
+                    cms.ReturnJson = { success: false, time: now, data: { messages: ['"' + entryName + '" is not empty — delete its contents first.'] } };
+                    return;
+                }
+                try {
+                    fs.rmdirSync(targetPath);
+                } catch (err) {
+                    cms.logError('[admin/browseImages folderRemove] rmdir failed: ' + err.message);
+                    cms.ReturnJson = { success: false, time: now, data: { messages: ['Failed to delete "' + entryName + '".'] } };
+                    return;
+                }
+            }
+
+            cms.ReturnJson = { success: true, time: now, data: { messages: ['"' + entryName + '" deleted.'] } };
+            return;
+        }
+
+        if (action === 'fileRename' || action === 'folderRename') {
+            if (!baseFolder) {
+                cms.ReturnJson = { success: false, time: now, data: { messages: ['Site baseFolder not configured [err-brw-001]'] } };
+                return;
+            }
+
+            const rawSource = String(cms.body.source || '').toLowerCase();
+            const sourceName = rawSource === 'files' ? 'files' : 'images';
+            const segments = cleanPathSegments(cms.body.path);
+            const oldName = String(cms.body.name || '');
+            const newName = String(cms.body.newname || '');
+
+            if (!isValidEntryName(oldName) || !isValidEntryName(newName)) {
+                cms.ReturnJson = { success: false, time: now, data: { messages: ['Invalid name.'] } };
+                return;
+            }
+
+            if (action === 'fileRename') {
+                // A file's extension can't change on rename — see header comment for why
+                // (prevents a quiet .jpg -> .exe sitting in a statically-served folder).
+                const oldExt = path.extname(oldName).toLowerCase();
+                const newExt = path.extname(newName).toLowerCase();
+                if (oldExt !== newExt) {
+                    cms.ReturnJson = { success: false, time: now, data: { messages: ['Can\'t change a file\'s extension when renaming — keep "' + oldExt + '".'] } };
+                    return;
+                }
+            }
+
+            const parentDir = path.join(baseFolder, 'content', sourceName, ...segments);
+            const oldPath = path.join(parentDir, oldName);
+            const newPath = path.join(parentDir, newName);
+
+            let stat;
+            try {
+                stat = fs.statSync(oldPath);
+            } catch (err) {
+                cms.ReturnJson = { success: false, time: now, data: { messages: ['"' + oldName + '" no longer exists.'] } };
+                return;
+            }
+            const expectedIsFile = action === 'fileRename';
+            if (stat.isFile() !== expectedIsFile) {
+                cms.ReturnJson = { success: false, time: now, data: { messages: ['"' + oldName + '" is not a ' + (expectedIsFile ? 'file' : 'folder') + '.'] } };
+                return;
+            }
+
+            if (oldName.toLowerCase() !== newName.toLowerCase() && fs.existsSync(newPath)) {
+                cms.ReturnJson = { success: false, time: now, data: { messages: ['A file or folder named "' + newName + '" already exists there.'] } };
+                return;
+            }
+
+            try {
+                fs.renameSync(oldPath, newPath);
+            } catch (err) {
+                cms.logError('[admin/browseImages ' + action + '] rename failed: ' + err.message);
+                cms.ReturnJson = { success: false, time: now, data: { messages: ['Failed to rename "' + oldName + '".'] } };
+                return;
+            }
+
+            cms.ReturnJson = { success: true, time: now, data: { messages: ['Renamed to "' + newName + '".'] } };
             return;
         }
 
