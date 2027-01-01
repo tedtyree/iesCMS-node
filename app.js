@@ -536,6 +536,27 @@ function stringifyCookies(thesecookies) {
             .join('; ');
 }
 
+// Builds 'Set-Cookie' header value strings from cms.newCookies [#REQ-COOKIE-01].
+// A plain string value (the original, still-supported form) -> session cookie, unchanged
+// behavior for every existing caller. An empty string -> clears the cookie (Max-Age=0), also
+// unchanged. A { value, maxAge } object -> a persistent cookie with that Max-Age (seconds).
+// Shared by the 'html', 'file', and 'redirect' resultType branches below so all three can set a
+// long-lived cookie, not just 'html'/'redirect' as before.
+function buildCookieHeaders(cms) {
+      const headers = [];
+      for (const [_ck, _cv] of Object.entries(cms.newCookies || {})) {
+            if (_cv === '') {
+                  headers.push(_ck + '=; Max-Age=0; Path=/');
+            } else if (_cv && typeof _cv === 'object') {
+                  const maxAge = Number(_cv.maxAge) || 0;
+                  headers.push(_ck + '=' + encodeURIComponent(_cv.value || '') + '; Path=/' + (maxAge > 0 ? '; Max-Age=' + maxAge : ''));
+            } else {
+                  headers.push(_ck + '=' + encodeURIComponent(_cv) + '; Path=/');
+            }
+      }
+      return headers;
+}
+
 
 // **************************************************************************
 // **************************************************************************
@@ -1010,6 +1031,11 @@ http.createServer(async (req, res) => {
                   res.end('Not found');
                   responseBuilt = true;
             } else {
+                  // A handler/engine that sets resultType='file' can also set cms.newCookies
+                  // (e.g. a long-lived cookie via the { value, maxAge } form) in the same response
+                  // [#REQ-COOKIE-01] — previously only the 'html'/'redirect' branches applied these.
+                  const fileCookieHeaders = buildCookieHeaders(cms);
+                  if (fileCookieHeaders.length) { res.setHeader('Set-Cookie', fileCookieHeaders); }
                   // JS/CSS tag replacement: opt-in only, via a leading [[{ ... }]] FlexJson header [#REQ-TAG-02]
                   // Files without that exact 3-byte prefix are streamed raw with zero overhead - this
                   // keeps third-party/minified files (which may coincidentally contain '[[') untouched.
@@ -1087,12 +1113,8 @@ http.createServer(async (req, res) => {
                         myHead.push(['Set-Cookie', `token=${cms.newToken}; Max-Age=${maxAge}; Path=/; HttpOnly; SameSite=Lax`]);
                   }
             }
-            for (const [_ck, _cv] of Object.entries(cms.newCookies || {})) {
-                  if (_cv === '') {
-                        myHead.push(['Set-Cookie', _ck + '=; Max-Age=0; Path=/']);
-                  } else {
-                        myHead.push(['Set-Cookie', _ck + '=' + encodeURIComponent(_cv) + '; Path=/']);
-                  }
+            for (const _ch of buildCookieHeaders(cms)) {
+                  myHead.push(['Set-Cookie', _ch]);
             }
             myHead.push(['Content-Type', 'text/html']);
 
@@ -1172,12 +1194,8 @@ http.createServer(async (req, res) => {
                   // This one does notshow an HTML page, does not set cookies, but only redirects.
                   // (see above for alternate redirect that displays an HTML page and sets cookies)
                   let myHead = [];
-                  for (const [_ck, _cv] of Object.entries(cms.newCookies || {})) {
-                        if (_cv === '') {
-                              myHead.push(['Set-Cookie', _ck + '=; Max-Age=0; Path=/']);
-                        } else {
-                              myHead.push(['Set-Cookie', _ck + '=' + encodeURIComponent(_cv) + '; Path=/']);
-                        }
+                  for (const _ch of buildCookieHeaders(cms)) {
+                        myHead.push(['Set-Cookie', _ch]);
                   }
                   myHead.push(['Location', cms.redirect]);
                   // cms.redirectStatusCode: optional, defaults to 302 (unchanged behavior for every

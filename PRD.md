@@ -1000,6 +1000,43 @@ on disk, with the correct `Content-Type: application/zip`, after the fix — and
 original bug first (`{}`/`application/json`) to be sure the diagnosis was right before changing
 anything.
 
+## Long-Lived Cookies via cms.newCookies [#REQ-COOKIE-01]
+
+`cms.newCookies` (the generic mechanism any engine/handler uses to ask `app.js` to set a cookie on
+the response) only ever produced a **session cookie** — no `Max-Age`/`Expires` at all — no matter
+which site or code path set it. Every existing caller sets a plain string value
+(`cms.newCookies.someKey = 'someValue'`), and `app.js`'s cookie-writing code built the
+`Set-Cookie` header as `key=value; Path=/` with nothing else. That's fine for things like
+`redirect_after_login` (meant to live only long enough to survive one login round-trip), but there
+was no way for any site to ask for a cookie that survives the browser closing.
+
+**Found needing this:** `websites/mmm`'s "free download" feature (`#MMM-FREE-DOWNLOAD-01` in that
+site's own `CLAUDE.md`) — a cookie that remembers "this visitor already typed a name/email once"
+so they're not asked again on every future download, for as long as realistically possible, not
+just for the current browser session.
+
+**Fix**, in `app.js`: a new helper, `buildCookieHeaders(cms)`, replaces the three near-identical
+inline loops over `Object.entries(cms.newCookies || {})` that previously lived separately in the
+`'html'`, `'redirect'`, and (newly) `'file'` `resultType` branches. It accepts two value shapes on
+any `cms.newCookies` entry:
+- A **plain string** (unchanged, existing behavior) → session cookie, `key=value; Path=/`.
+- An **empty string** (unchanged, existing behavior) → clears the cookie, `key=; Max-Age=0; Path=/`.
+- A **`{ value, maxAge }` object** (new) → persistent cookie, `key=value; Path=/; Max-Age=<maxAge
+  in seconds>`. Example: `cms.newCookies.mmmFreeInfo = { value: '1', maxAge: 60 * 60 * 24 * 365 };`
+  for a one-year cookie.
+
+Zero impact on any existing caller — every current use of `cms.newCookies` anywhere in the
+codebase (`cms.newCookies.mimic`, `.redirect_after_login`, etc.) passes a plain string, which
+`buildCookieHeaders()` handles exactly as the old inline code did.
+
+**Also extended cookie-setting to the `'file'` resultType branch**, which previously didn't apply
+`cms.newCookies` at all (only `'html'`/`'redirect'` did) — a handler/engine that sets
+`cms.resultType = 'file'` (see `#REQ-API-13` above for that mechanism) can now also set a cookie
+in that same response, via `res.setHeader('Set-Cookie', [...])` (Node supports an array value for
+multiple `Set-Cookie` headers in one response). This is what lets mmm's free-download gate set the
+long-lived cookie and stream the file in a single request/response, rather than needing a
+redirect round-trip just to get both to happen.
+
 ## Ideas
 
 - Make FlexJson object iterable + easy way to convert to a traditional JSON object
